@@ -273,6 +273,13 @@ void ApplyDefaultStates(X86Context& ctx) {
         // the color mask method is enabled on every channel at power on. This image has no
         // D3D_InitDefaultState, and a title that leaves the mask alone would otherwise draw nothing.
         SetSimple(gpu::kMColorWriteEnable, 0x01010101);
+        // stencil masks are every bit, the test is ALWAYS and the ops KEEP. A title that never
+        // writes them (this one does not) would otherwise record no shadow volume.
+        SetSimple(gpu::kMStencilMask, 0xFFFFFFFF);
+        SetSimple(gpu::kMStencilWriteMask, 0xFFFFFFFF);
+        SetSimple(gpu::kMStencilFunc, 0x207);
+        SetSimple(gpu::kMStencilZFail, 0x1E00);
+        SetSimple(gpu::kMStencilPass, 0x1E00);
     }
 }
 

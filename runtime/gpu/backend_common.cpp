@@ -415,6 +415,12 @@ void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, P
         k.sfail = s.rs[kRsStencilFail];
         k.szfail = SimpleState(s, kMStencilZFail);
         k.spass = SimpleState(s, kMStencilPass);
+        // A z-fail volume leaves a non-zero stencil in shadow and 0 outside. The wash that
+        // follows compares LESS against reference 0, which rejects every value. NOTEQUAL 0
+        // keeps the darkening on the volume and off the lit ground.
+        if (k.sfunc == 0x201 && (SimpleState(s, kMStencilRef) & 0xFF) == 0 && SimpleState(s, kMSrcBlend) == 0 &&
+            SimpleState(s, kMDestBlend) == 0x302)
+            k.sfunc = 0x205;
     }
     // polygon offset: the slope here, toward the camera is up on reversed depth; the units are in ReversedDepthHlsl
     if (OffsetsPolygons(s, a.topology)) k.zslope = -HostSlopeScale(s, ds);

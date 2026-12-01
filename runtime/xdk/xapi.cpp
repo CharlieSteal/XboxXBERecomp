@@ -10,6 +10,11 @@
 #define SYM_XInputGetCapabilities FFFFFC00
 #define HAS_XInputGetCapabilities 0
 #endif
+// the pointer XInputOpen is given, when that is not the record XGetDevices reads
+#ifndef SYM_XPP_GamepadOpenType
+#define SYM_XPP_GamepadOpenType 0
+#define HAS_XPP_GamepadOpenType 0
+#endif
 
 using namespace kernel;
 
@@ -22,17 +27,22 @@ constexpr hle::Va kMemoryUnitType = SYM(XPP_MemoryUnitType);
 std::mutex g_ports_lock;
 bool g_poller = false;
 
+void PublishPorts(uint32_t base, uint32_t cur) {
+    if (!base) return;
+    uint32_t old = R32(base + XDK_XPP_Current);
+    if (cur == old) return;
+    W32(base + XDK_XPP_Changed, R32(base + XDK_XPP_Changed) | (cur ^ old));
+    W32(base + XDK_XPP_Current, cur);
+}
+
 void UpdatePorts() {
     std::lock_guard<std::mutex> lock(g_ports_lock);
     uint32_t cur = 0;
     for (int p = 0; p < 4; p++)
         if (input::Poll(p).connected) cur |= 1u << p;
-    uint32_t old = R32(kGamepadType + XDK_XPP_Current);
-    if (cur != old) {
-        W32(kGamepadType + XDK_XPP_Changed, R32(kGamepadType + XDK_XPP_Changed) | (cur ^ old));
-        W32(kGamepadType + XDK_XPP_Current, cur);
-        LOGI("xapi: controller ports now %X", cur);
-    }
+    PublishPorts(kGamepadType, cur);
+    // Open's type pointer is a second copy of the same current/changed/previous record
+    if (HAS(XPP_GamepadOpenType)) PublishPorts(SYM(XPP_GamepadOpenType), cur);
 }
 
 struct Handle {
@@ -41,6 +51,11 @@ struct Handle {
     input::Pad last;
 };
 std::unordered_map<uint32_t, Handle> g_handles;
+
+bool GamepadOpenType(uint32_t type) {
+    if (type == kGamepadType) return true;
+    return HAS(XPP_GamepadOpenType) && type == SYM(XPP_GamepadOpenType);
+}
 
 }  // namespace
 
@@ -54,6 +69,11 @@ HLE_STDCALL(XInitDevices, 2) {
     W32(kGamepadType + XDK_XPP_Current, 0);
     W32(kGamepadType + XDK_XPP_Changed, 0);
     W32(kGamepadType + XDK_XPP_Previous, 0);
+    if (HAS(XPP_GamepadOpenType)) {
+        W32(SYM(XPP_GamepadOpenType) + XDK_XPP_Current, 0);
+        W32(SYM(XPP_GamepadOpenType) + XDK_XPP_Changed, 0);
+        W32(SYM(XPP_GamepadOpenType) + XDK_XPP_Previous, 0);
+    }
     if (HAS(XPP_MemoryUnitType)) {  // titles without memory unit support have no record
         W32(kMemoryUnitType + XDK_XPP_Current, 0);
         W32(kMemoryUnitType + XDK_XPP_Changed, 0);
@@ -74,7 +94,7 @@ HLE_STDCALL(XInitDevices, 2) {
 
 HLE_STDCALL(XInputOpen, 4) {
     uint32_t type = a[0], port = a[1];
-    if (type != kGamepadType || port > 3) return 0;
+    if (!GamepadOpenType(type) || port > 3) return 0;
     uint32_t h = mem::AllocSystem(16);
     std::lock_guard<std::mutex> lock(g_ports_lock);
     g_handles[h] = {port, 0, {}};

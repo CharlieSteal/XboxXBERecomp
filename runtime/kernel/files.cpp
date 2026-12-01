@@ -19,6 +19,7 @@ namespace {
 std::mutex g_links_lock;
 std::map<std::string, std::string> g_links;    // upper case "\??\D:" -> "\Device\CdRom0"
 std::map<std::string, fs::path> g_devices;     // upper case device -> host directory
+std::string g_save_root;
 constexpr char kCdRom[] = "\\DEVICE\\CDROM0";
 
 std::string Upper(std::string s) {
@@ -186,18 +187,32 @@ std::string ReadCString(uint32_t va, size_t max) {
     return s;
 }
 
+void MountDevice(const std::string& device, const std::string& host_dir) {
+    std::lock_guard<std::mutex> lock(g_links_lock);
+    // The guest creates this directory. Creating it first makes a memory-unit mount
+    // treat the empty folder as another card and refuse it.
+    g_devices[Upper(Normalize(device))] = host_dir;
+}
+
+void SetSaveRoot(const std::string& dir) {
+    std::lock_guard<std::mutex> lock(g_links_lock);
+    g_save_root = dir;
+}
+
 void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
     std::lock_guard<std::mutex> lock(g_links_lock);
     fs::path d = data_dir;
     g_devices[kCdRom] = game_dir;
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION1"] = d / "E";
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION2"] = d / "C";
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION3"] = d / "X";
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION4"] = d / "Y";
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION5"] = d / "Z";
-    for (auto& [k, v] : g_devices) {
+    // E: holds UDATA and TDATA. The save root replaces that partition; the guest creates the folders.
+    const fs::path parts[] = {g_save_root.empty() ? d / "E" : fs::path(g_save_root), d / "C", d / "X", d / "Y", d / "Z"};
+    const char* keys[] = {
+        "\\DEVICE\\HARDDISK0\\PARTITION1", "\\DEVICE\\HARDDISK0\\PARTITION2", "\\DEVICE\\HARDDISK0\\PARTITION3",
+        "\\DEVICE\\HARDDISK0\\PARTITION4", "\\DEVICE\\HARDDISK0\\PARTITION5",
+    };
+    for (int i = 0; i < 5; i++) {
+        g_devices[keys[i]] = parts[i];
         std::error_code ec;
-        fs::create_directories(v, ec);
+        fs::create_directories(parts[i], ec);
     }
     g_links["\\??\\D:"] = "\\Device\\CdRom0";
     const Disc* disc = MountedDisc();
@@ -589,21 +604,36 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
     return kSuccess;
 }
 
+// 16 KiB allocation units. Two GiB is plenty for a save and still fits the guest's 32-bit
+// free-space helper: four GiB or more shifts down by 10 and back up to zero, which is no blocks.
+uint64_t AvailableUnits(uint32_t handle) {
+    constexpr uint64_t kUnit = 32ull * 512;  // sectors per unit times bytes per sector
+    constexpr uint64_t kSaveBytes = 75ull * 16384;
+    constexpr uint64_t kPlenty = 0x20000;  // 2 GiB
+    auto f = FileFromHandle(handle);
+    if (!f || f->host.empty()) return kPlenty;
+    std::error_code ec;
+    auto space = fs::space(f->dir ? f->host : fs::path(f->host).parent_path(), ec);
+    if (!ec && space.available < kSaveBytes) return 0;
+    return kPlenty;
+}
+
 KERNEL_EXPORT(218, NtQueryVolumeInformationFile, 5) {
     uint32_t iosb = a[1], out = a[2], len = a[3], cls = a[4];
     std::memset(HostPtr(out), 0, len);
+    uint64_t free_units = AvailableUnits(a[0]);
     switch (cls) {
-        case 3:  // FileFsSizeInformation: 16 GiB total, 8 GiB free in 16 KiB units
-            W64(out, 0x100000);
-            W64(out + 8, 0x80000);
+        case 3:  // FileFsSizeInformation: 2 GiB total, free space in 16 KiB units
+            W64(out, 0x20000);
+            W64(out + 8, free_units);
             W32(out + 0x10, 32);
             W32(out + 0x14, 512);
             IoStatus(iosb, kSuccess, 0x18);
             return kSuccess;
         case 7:  // FileFsFullSizeInformation
-            W64(out, 0x100000);
-            W64(out + 8, 0x80000);
-            W64(out + 0x10, 0x80000);
+            W64(out, 0x20000);
+            W64(out + 8, free_units);
+            W64(out + 0x10, free_units);
             W32(out + 0x18, 32);
             W32(out + 0x1C, 512);
             IoStatus(iosb, kSuccess, 0x20);

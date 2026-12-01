@@ -183,6 +183,10 @@ std::vector<ThreadRef> Threads();
 
 // files
 void MountDefaults(const std::string& game_dir, const std::string& data_dir);
+// Partition1 (E:, where UDATA and TDATA are saved). Empty leaves it under the hard-disk folder.
+void SetSaveRoot(const std::string& dir);
+// an extra Xbox device path, created on the host. A later MountDefaults does not remove it.
+void MountDevice(const std::string& device, const std::string& host_dir);
 bool CreateSymbolicLink(const std::string& link, const std::string& target);
 bool DeleteSymbolicLink(const std::string& link);
 std::string QuerySymbolicLink(const std::string& link);

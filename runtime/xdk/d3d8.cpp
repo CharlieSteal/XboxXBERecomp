@@ -144,9 +144,6 @@ std::unordered_map<uint32_t, std::shared_ptr<gpu::VertexShader>> g_vs;
 std::unordered_map<uint32_t, std::shared_ptr<gpu::PixelShader>> g_ps;
 std::array<uint32_t, 3> g_buffers{};  // front, back surfaces
 uint32_t g_buffer_count = 2;
-// set when this frame clears or draws. A present with none of either repeats the last picture:
-// rotating a buffer the title did not redraw flashes the previous allocation.
-bool g_frame_drawn = false;
 uint32_t g_depth = 0;
 // the console's frame buffers are the multisample factor times the asked size, and after SetBackBufferScale it draws
 // to only their top-left part; CopyRects blits those pixels as they lie
@@ -272,7 +269,11 @@ void SetComplex(uint32_t rs, uint32_t v) {
 // The library's default render and texture stage states; its pushes land in the scratch buffer
 void ApplyDefaultStates(X86Context& ctx) {
     if (HAS(D3D_InitDefaultState)) GUEST_CALL(D3D_InitDefaultState, ctx, {});
-    else LOG_FIRST(1, "d3d: the image has no D3D_InitDefaultState, default states were not applied");
+    else {
+        // the color mask method is enabled on every channel at power on. This image has no
+        // D3D_InitDefaultState, and a title that leaves the mask alone would otherwise draw nothing.
+        SetSimple(gpu::kMColorWriteEnable, 0x01010101);
+    }
 }
 
 // The frame buffers a D3DPRESENT_PARAMETERS asks for become the device's targets, the viewport covers them. The
@@ -632,10 +633,13 @@ std::atomic<uint32_t> g_presents{0};
 }  // namespace
 
 HLE_STDCALL(D3DDevice_Swap, 1) {
-    app::SplashFirstFrame();
-    // handed over from the previous instance: the window opens on the second frame, the first picture with
-    // anything drawn over it right after
-    if (app::HandingOver() && g_presents >= 2) {
+    // flags 0 is the library's default, which it turns into 5. Bit 2 (value 4) is the flip.
+    // This frame draws the menu, calls Swap(2) while that picture is still the render target, then
+    // clears and draws two scanlines before Swap(4). Showing the flip presents those scanlines.
+    uint32_t flags = a[0] ? a[0] : 5;
+    bool flip = flags & 4;
+    if (!flip) app::SplashFirstFrame();
+    if (!flip && app::HandingOver() && g_presents >= 2) {
         {
             std::lock_guard<std::recursive_mutex> lock(g_lock);
             if (g_backend) g_backend->Flush();
@@ -643,10 +647,8 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         app::FinishHandover();
     }
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    g_presents++;
-    // the kept display is shown until the title presents its own
+    if (!flip) g_presents++;
     kernel::SetSavedDataAddress(0);
-    // the ramp an inlined SetGammaRamp left for the vertical blank that shows this swap
     if (g_backend && XDK_CDevice_GammaPending != xdk::kUnknown && XDK_CDevice_GammaRamps != xdk::kUnknown) {
         uint32_t i = Dev(kDevSwapCount) & 1;
         if (Dev(XDK_CDevice_GammaPending + i * 4) == 1) {
@@ -654,34 +656,23 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
             g_backend->SetGamma(static_cast<const uint8_t*>(HostPtr(kDevice + XDK_CDevice_GammaRamps + i * 0x300)));
         }
     }
-    Walk(Dev(kDevPush));  // reports asked for at the end of the frame
-    // the back buffer was drawn this frame; otherwise the front buffer still holds the last picture
-    uint32_t shown = g_frame_drawn || !g_buffers[0] ? g_buffers[1] : g_buffers[0];
-    if (g_backend) g_backend->Present(SurfaceOf(shown));
-    app::Pace();
-    // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data.
-    // rotating a frame the title did not redraw swaps in the other allocation and the picture strobes.
-    if (g_frame_drawn) {
-        uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);
-        for (uint32_t i = g_buffer_count - 1; i > 0; i--) {
-            W32(g_buffers[i] + 4, R32(g_buffers[i - 1] + 4));
-            W32(g_buffers[i] + 8, R32(g_buffers[i - 1] + 8));
-        }
-        W32(g_buffers[0] + 4, data);
-        W32(g_buffers[0] + 8, lk);
-        g_frame_drawn = false;
+    Walk(Dev(kDevPush));
+    if (!flip) {
+        if (g_backend) g_backend->Present(g_state.rt.data ? g_state.rt : SurfaceOf(g_buffers[1]));
+        app::Pace();
     }
-    g_state.rt = SurfaceOf(Dev(kDevRenderTarget));
-    uint32_t n = Dev(kDevSwapCount) + 1;
-    SetDev(kDevSwapCount, n);
-    return n;
+    if (flip) {
+        uint32_t n = Dev(kDevSwapCount) + 1;
+        SetDev(kDevSwapCount, n);
+        return n;
+    }
+    return Dev(kDevSwapCount);
 }
 
 HLE_STDCALL(D3DDevice_Clear, 6) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     const uint8_t* rects = a[0] && a[1] ? static_cast<const uint8_t*>(HostPtr(a[1])) : nullptr;
     if (g_backend) g_backend->Clear(g_state, a[0], rects, a[2], a[3], ArgF(a, 4), a[5]);
-    g_frame_drawn = true;
     return 0;
 }
 
@@ -1225,7 +1216,6 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
     SyncDeferred();
     if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
-    g_frame_drawn = true;
     return 0;
 }
 
@@ -1235,7 +1225,6 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     SyncDeferred();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
-    g_frame_drawn = true;
     return 0;
 }
 
@@ -1440,7 +1429,6 @@ HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
     DrawUp(a[0], a[1], HostPtr(a[2]), a[3]);
-    g_frame_drawn = true;
     return 0;
 }
 // (prim, index count, 16 bit indices, vertices, stride)
@@ -1448,7 +1436,6 @@ HLE_STDCALL(D3DDevice_DrawIndexedVerticesUP, 5) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
     DrawUp(a[0], a[1], HostPtr(a[3]), a[4], static_cast<const uint16_t*>(HostPtr(a[2])));
-    g_frame_drawn = true;
     return 0;
 }
 

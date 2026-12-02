@@ -1854,7 +1854,8 @@ void D3D11Backend::BlitFrame(Target& t) {
     float h = float(bb_h_);
     float vw = std::min(w, h * aspect);
     float vh = vw / aspect;
-    float uv[4] = {0, 0, 1, 1};
+    float uv[4];
+    FrameUv(t, uv);
     D3D11_VIEWPORT vp{(w - vw) / 2, (h - vh) / 2, vw, vh, 0, 1};
     D3D11_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     ctx_->RSSetViewports(1, &vp);

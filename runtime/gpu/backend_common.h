@@ -248,6 +248,8 @@ bool Changed(const TargetBase& t);
 bool LatchCpuWrite(TargetBase& t);
 std::vector<uint8_t> LatchCpuChanges(TargetBase& t);
 uint64_t TargetMapKey(uint32_t data, bool depth);
+// origin and size of the picture inside the overscan, for a present onto the full host quad
+void FrameUv(const TargetBase& t, float uv[4]);
 RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1);
 RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h);
 

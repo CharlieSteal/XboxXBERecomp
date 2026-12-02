@@ -3037,7 +3037,8 @@ void VulkanBackend::BlitFrame(Target& t) {
     float h = float(bb_h_);
     float vw = std::min(w, h * aspect);
     float vh = vw / aspect;
-    float uv[4] = {0, 0, 1, 1};
+    float uv[4];
+    FrameUv(t, uv);
     SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
     Blit(t.img.view, uv, {.gamma = gamma_});

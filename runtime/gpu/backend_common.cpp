@@ -250,6 +250,22 @@ uint8_t ShadowDepthKind(uint32_t format) { return format == kFmtD16 || format ==
 // bytes per row of a 32 bit surface in guest memory, rounded to 64
 uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
 
+// The picture is 640x480. This title draws the middle 448 rows (viewport y 16) and leaves
+// 16 above and below. A television hides those as overscan. The present quad stays the full
+// host frame, so these UVs are the drawn rows only and the black rows stay off screen.
+void FrameUv(const TargetBase& t, float uv[4]) {
+    uv[0] = 0;
+    uv[1] = 0;
+    uv[2] = 1;
+    uv[3] = 1;
+    if (t.gh != 480) return;
+    constexpr float kOverscan = 16;
+    float y0 = (kOverscan + 0.5f) / float(t.gh);
+    float y1 = (float(t.gh) - kOverscan - 0.5f) / float(t.gh);
+    uv[1] = y0;
+    uv[3] = y1 - y0;
+}
+
 uint64_t MemSig(uint32_t data, uint32_t total) {
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
     uint64_t sig = Hash(&total, sizeof(total));

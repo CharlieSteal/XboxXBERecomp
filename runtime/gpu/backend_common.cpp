@@ -250,20 +250,22 @@ uint8_t ShadowDepthKind(uint32_t format) { return format == kFmtD16 || format ==
 // bytes per row of a 32 bit surface in guest memory, rounded to 64
 uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
 
-// The picture is 640x480. This title draws the middle 448 rows (viewport y 16) and leaves
-// 16 above and below. A television hides those as overscan. The present quad stays the full
-// host frame, so these UVs are the drawn rows only and the black rows stay off screen.
+// The picture is 640x480. This title leaves 16 rows above and below undrawn. Cropping only
+// those rows and filling the host quad stretches the picture vertically. The same fraction
+// of each side (about 21 pixels of a 640-wide picture) keeps the 640x480 aspect. The present
+// quad stays the full host frame.
 void FrameUv(const TargetBase& t, float uv[4]) {
     uv[0] = 0;
     uv[1] = 0;
     uv[2] = 1;
     uv[3] = 1;
-    if (t.gh != 480) return;
-    constexpr float kOverscan = 16;
-    float y0 = (kOverscan + 0.5f) / float(t.gh);
-    float y1 = (float(t.gh) - kOverscan - 0.5f) / float(t.gh);
-    uv[1] = y0;
-    uv[3] = y1 - y0;
+    if (t.gw != 640 || t.gh != 480) return;
+    // half a row past the overscan, so the linear sample does not blend the black rows in
+    constexpr float kInset = (16.0f + 0.5f) / 480.0f;
+    uv[0] = kInset;
+    uv[1] = kInset;
+    uv[2] = 1.0f - 2.0f * kInset;
+    uv[3] = 1.0f - 2.0f * kInset;
 }
 
 uint64_t MemSig(uint32_t data, uint32_t total) {

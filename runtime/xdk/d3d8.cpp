@@ -17,6 +17,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "app/app.h"
 #include "core/diag.h"
@@ -378,6 +379,74 @@ void VerticalBlank(X86Context& ctx) {
 
 gpu::State& State() { return g_state; }
 std::recursive_mutex& Lock() { return g_lock; }
+
+void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!surface || !g_backend) return;
+    gpu::TextureDesc movie;
+    if (!gpu::Describe(surface, movie) || !movie.data || !movie.width || !movie.height) {
+        LOG_FIRST(4, "movie: surface %08X is not readable", surface);
+        return;
+    }
+    gpu::Surface front = g_state.rt.header ? g_state.rt : SurfaceOf(g_buffers[1]);
+    gpu::TextureDesc fb;
+    if (!gpu::DescribeSurface(front, fb) || !fb.data || !fb.linear || !fb.pitch) {
+        LOG_FIRST(4, "movie: the frame buffer is not a linear surface");
+        return;
+    }
+    uint32_t bpp = gpu::Format(fb.format).bits / 8;
+    if (bpp != 2 && bpp != 4) {
+        LOG_FIRST(4, "movie: frame format %X is not 16 or 32 bit", fb.format);
+        return;
+    }
+    std::vector<uint8_t> bgra;
+    uint32_t row = 0;
+    gpu::DecodeLevel(movie, 0, 0, static_cast<const uint8_t*>(HostPtr(movie.data)), nullptr, bgra, row);
+    if (bgra.size() < size_t(movie.height) * row || row < movie.width * 4) return;
+
+    auto rect = [](uint32_t p, int32_t& l, int32_t& t, int32_t& r, int32_t& b) {
+        if (!p) return;
+        l = int32_t(R32(p));
+        t = int32_t(R32(p + 4));
+        r = int32_t(R32(p + 8));
+        b = int32_t(R32(p + 12));
+    };
+    int32_t sl = 0, st = 0, sr = int32_t(movie.width), sb = int32_t(movie.height);
+    int32_t dl = 0, dt = 0, dr = int32_t(fb.width), db = int32_t(fb.height);
+    rect(src_rect, sl, st, sr, sb);
+    rect(dst_rect, dl, dt, dr, db);
+    int32_t sw = sr - sl, sh = sb - st, dw = dr - dl, dh = db - dt;
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOGR("movie: %ux%u format %X onto %ux%u format %X", movie.width, movie.height, movie.format, fb.width, fb.height,
+             fb.format);
+    }
+
+    uint8_t* dst = static_cast<uint8_t*>(HostPtr(fb.data));
+    std::memset(dst, 0, size_t(fb.pitch) * fb.height);
+    int32_t y0 = std::max(dt, 0), y1 = std::min(db, int32_t(fb.height));
+    int32_t x0 = std::max(dl, 0), x1 = std::min(dr, int32_t(fb.width));
+    for (int32_t y = y0; y < y1; y++) {
+        int32_t sy = st + (y - dt) * sh / dh;
+        sy = std::clamp(sy, 0, int32_t(movie.height) - 1);
+        uint8_t* line = dst + size_t(y) * fb.pitch;
+        for (int32_t x = x0; x < x1; x++) {
+            int32_t sx = sl + (x - dl) * sw / dw;
+            sx = std::clamp(sx, 0, int32_t(movie.width) - 1);
+            const uint8_t* p = bgra.data() + size_t(sy) * row + size_t(sx) * 4;
+            if (bpp == 4) {
+                std::memcpy(line + size_t(x) * 4, p, 4);
+            } else {
+                uint16_t c = uint16_t((p[2] >> 3) << 11 | (p[1] >> 2) << 5 | (p[0] >> 3));
+                std::memcpy(line + size_t(x) * 2, &c, 2);
+            }
+        }
+    }
+    gpu::MarkDirty(front.header);
+    g_backend->Present(front);
+}
 
 }  // namespace d3d
 

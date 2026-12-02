@@ -381,7 +381,7 @@ gpu::State& State() { return g_state; }
 std::recursive_mutex& Lock() { return g_lock; }
 
 void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
-    gpu::Surface front{};
+    gpu::Surface layer{};
     gpu::Backend* backend = nullptr;
     {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
@@ -391,9 +391,10 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
         LOG_FIRST(4, "movie: surface %08X is not readable", surface);
         return;
     }
-    front = g_state.rt.header ? g_state.rt : SurfaceOf(g_buffers[1]);
+    // The picture is only the size the overlay scales into. The movie is not drawn into it.
+    gpu::Surface picture = g_state.rt.header ? g_state.rt : SurfaceOf(g_buffers[1]);
     gpu::TextureDesc fb;
-    if (!gpu::DescribeSurface(front, fb) || !fb.data || !fb.linear || !fb.pitch) {
+    if (!gpu::DescribeSurface(picture, fb) || !fb.data || !fb.linear || !fb.pitch) {
         LOG_FIRST(4, "movie: the frame buffer is not a linear surface");
         return;
     }
@@ -427,14 +428,29 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
              fb.format);
     }
 
-    uint8_t* dst = static_cast<uint8_t*>(HostPtr(fb.data));
-    std::memset(dst, 0, size_t(fb.pitch) * fb.height);
-    int32_t y0 = std::max(dt, 0), y1 = std::min(db, int32_t(fb.height));
-    int32_t x0 = std::max(dl, 0), x1 = std::min(dr, int32_t(fb.width));
+    // A 640x448 frame scaled onto 640x480 puts the picture's top and bottom rows outside the
+    // title's viewport. The hardware overlay is its own layer, so those rows never enter the
+    // colour buffer. A television crops them as overscan. Writing them into the picture left
+    // the last frame there after the movie, because the title does not draw that overscan again.
+    static uint32_t scratch = 0;
+    static uint32_t scratch_w = 0, scratch_h = 0, scratch_fmt = 0;
+    if (!scratch || scratch_w != fb.width || scratch_h != fb.height || scratch_fmt != fb.format) {
+        scratch = NewSurface(fb.width, fb.height, fb.format, bpp);
+        scratch_w = fb.width;
+        scratch_h = fb.height;
+        scratch_fmt = fb.format;
+    }
+    layer = SurfaceOf(scratch);
+    gpu::TextureDesc dest;
+    if (!gpu::DescribeSurface(layer, dest) || !dest.data || !dest.pitch) return;
+    uint8_t* dst = static_cast<uint8_t*>(HostPtr(dest.data));
+    std::memset(dst, 0, size_t(dest.pitch) * dest.height);
+    int32_t y0 = std::max(dt, 0), y1 = std::min(db, int32_t(dest.height));
+    int32_t x0 = std::max(dl, 0), x1 = std::min(dr, int32_t(dest.width));
     for (int32_t y = y0; y < y1; y++) {
         int32_t sy = st + (y - dt) * sh / dh;
         sy = std::clamp(sy, 0, int32_t(movie.height) - 1);
-        uint8_t* line = dst + size_t(y) * fb.pitch;
+        uint8_t* line = dst + size_t(y) * dest.pitch;
         for (int32_t x = x0; x < x1; x++) {
             int32_t sx = sl + (x - dl) * sw / dw;
             sx = std::clamp(sx, 0, int32_t(movie.width) - 1);
@@ -447,12 +463,12 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
             }
         }
     }
-    gpu::MarkDirty(front.header);
+    gpu::MarkDirty(layer.header);
     backend = g_backend.get();
     }
     // Present waits on the swap chain. Holding the device lock across that wait stalls
     // anything the window thread needs from the device, and the picture never advances.
-    if (backend) backend->Present(front);
+    if (backend) backend->Present(layer);
 }
 
 }  // namespace d3d

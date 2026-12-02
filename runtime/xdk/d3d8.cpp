@@ -381,6 +381,9 @@ gpu::State& State() { return g_state; }
 std::recursive_mutex& Lock() { return g_lock; }
 
 void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
+    gpu::Surface front{};
+    gpu::Backend* backend = nullptr;
+    {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     if (!surface || !g_backend) return;
     gpu::TextureDesc movie;
@@ -388,7 +391,7 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
         LOG_FIRST(4, "movie: surface %08X is not readable", surface);
         return;
     }
-    gpu::Surface front = g_state.rt.header ? g_state.rt : SurfaceOf(g_buffers[1]);
+    front = g_state.rt.header ? g_state.rt : SurfaceOf(g_buffers[1]);
     gpu::TextureDesc fb;
     if (!gpu::DescribeSurface(front, fb) || !fb.data || !fb.linear || !fb.pitch) {
         LOG_FIRST(4, "movie: the frame buffer is not a linear surface");
@@ -445,7 +448,11 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
         }
     }
     gpu::MarkDirty(front.header);
-    g_backend->Present(front);
+    backend = g_backend.get();
+    }
+    // Present waits on the swap chain. Holding the device lock across that wait stalls
+    // anything the window thread needs from the device, and the picture never advances.
+    if (backend) backend->Present(front);
 }
 
 }  // namespace d3d

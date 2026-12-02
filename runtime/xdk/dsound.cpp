@@ -176,6 +176,8 @@ constexpr uint32_t kPacketPending = 0x8000000A, kFlushed = 0x80004004;  // E_PEN
 struct Packet {
     uint32_t data, size, completed_ptr, status_ptr, context;
     uint32_t used = 0;
+    uint32_t owned = 0;  // a copy, so the title can reuse its buffer before this finishes playing
+    bool reported = false;
 };
 
 // DSMIXBIN numbers the host mixes by name
@@ -349,7 +351,9 @@ float Sample(Voice& v, uint32_t data, uint32_t f, int c) {
     return s / 32768.0f;
 }
 
-void Complete(Voice& v, Packet& pk, uint32_t status) {
+void TellPacket(Voice& v, Packet& pk, uint32_t status) {
+    if (pk.reported) return;
+    pk.reported = true;
     if (pk.completed_ptr) W32(pk.completed_ptr, status == 0 ? pk.size : pk.used);
     if (pk.status_ptr) W32(pk.status_ptr, status);
     if (v.callback) {
@@ -357,6 +361,14 @@ void Complete(Voice& v, Packet& pk, uint32_t status) {
         g_done_cv.notify_one();
     } else if (pk.context) {
         if (ObjectRef e = FromHandle(pk.context)) SetEvent(*e);
+    }
+}
+
+void Complete(Voice& v, Packet& pk, uint32_t status) {
+    TellPacket(v, pk, status);
+    if (pk.owned) {
+        mem::FreeSystem(pk.owned);
+        pk.owned = 0;
     }
 }
 
@@ -644,6 +656,10 @@ struct Cursor {
 
 // the stream's frame at its position, none once its packets ran out
 std::optional<Cursor> StreamFrame(Voice& v) {
+    // The movie will not read another packet while this one still says pending. The copy is already
+    // taken, so the title can have its buffer back once this packet is the one being heard. Telling
+    // it any sooner lets the movie overwrite pictures it has not decoded yet.
+    if (!v.packets.empty() && !v.packets.front().reported) TellPacket(v, v.packets.front(), 0);
     uint32_t f = uint32_t(v.pos);
     while (!v.packets.empty() && f >= FramesOf(v, v.packets.front().size)) {
         Packet pk = v.packets.front();
@@ -1455,6 +1471,15 @@ STREAM(Process, 3) {
     uint32_t in = a[1];
     if (!in) return 0;
     Packet pk{R32(in), R32(in + 4), R32(in + 8), R32(in + 12), R32(in + 16)};
+    // Copy the packet so playback can keep it after the title reuses the buffer. The title is told
+    // the buffer is free when this packet reaches the mixer, not in this call.
+    if (pk.size && pk.data) {
+        uint32_t copy = mem::AllocSystem(pk.size);
+        if (copy) {
+            std::memcpy(HostPtr(copy), HostPtr(pk.data), pk.size);
+            pk.data = pk.owned = copy;
+        }
+    }
     if (pk.completed_ptr) W32(pk.completed_ptr, 0);
     if (pk.status_ptr) W32(pk.status_ptr, kPacketPending);
     v.packets.push_back(pk);
@@ -1478,8 +1503,11 @@ STREAM(FlushEx, 4) {
     return 0;
 }
 STREAM(Pause, 2) {
+    // 1 pauses. 0 and 2 clear the pause bit. 2 also sets a voice bit; treating that as
+    // "do not play until SynchPlayback" holds the movie's packets pending, and it stops
+    // reading. This image never calls SynchPlayback, so the stream plays.
     v.paused = a[1] == 1;
-    v.sync = a[1] == 2;
+    if (a[1] != 1) v.sync = false;
     return 0;
 }
 // (this, time low, time high, flags): takes effect now, the timestamp is not honored

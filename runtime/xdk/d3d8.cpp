@@ -22,6 +22,7 @@
 #include "app/app.h"
 #include "core/diag.h"
 #include "gpu/backend.h"
+#include "gpu/backend_common.h"
 #include "gpu/shaders.h"
 #include "gpu/simple_dirty.h"
 #include "gpu/texture.h"
@@ -380,7 +381,6 @@ void VerticalBlank(X86Context& ctx) {
 // icon) and to tear the render thread's command batch. The latest frame is published here. While the
 // title is swapping, its present shows that frame and the movie thread does not present of its own.
 std::atomic<uint32_t> g_movie_hdr{0};
-std::atomic<int64_t> g_movie_ms{0};
 std::atomic<int64_t> g_game_ms{0};
 
 int64_t SteadyMs() {
@@ -389,13 +389,6 @@ int64_t SteadyMs() {
 }
 
 void NoteGameFrame() { g_game_ms.store(SteadyMs(), std::memory_order_relaxed); }
-
-bool MovieOnScreen(gpu::Surface& out) {
-    uint32_t hdr = g_movie_hdr.load(std::memory_order_acquire);
-    if (!hdr || SteadyMs() - g_movie_ms.load(std::memory_order_relaxed) > 200) return false;
-    out = SurfaceOf(hdr);
-    return out.header != 0;
-}
 
 }  // namespace
 
@@ -471,16 +464,19 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
     if (!gpu::DescribeSurface(layer, dest) || !dest.data || !dest.pitch) return;
     uint8_t* dst = static_cast<uint8_t*>(HostPtr(dest.data));
     std::memset(dst, 0, size_t(dest.pitch) * dest.height);
+    std::vector<uint8_t> picture_px(size_t(dest.width) * dest.height * 4, 0);
     int32_t y0 = std::max(dt, 0), y1 = std::min(db, int32_t(dest.height));
     int32_t x0 = std::max(dl, 0), x1 = std::min(dr, int32_t(dest.width));
     for (int32_t y = y0; y < y1; y++) {
         int32_t sy = st + (y - dt) * sh / dh;
         sy = std::clamp(sy, 0, int32_t(movie.height) - 1);
         uint8_t* line = dst + size_t(y) * dest.pitch;
+        uint8_t* out = picture_px.data() + size_t(y) * dest.width * 4;
         for (int32_t x = x0; x < x1; x++) {
             int32_t sx = sl + (x - dl) * sw / dw;
             sx = std::clamp(sx, 0, int32_t(movie.width) - 1);
             const uint8_t* p = bgra.data() + size_t(sy) * row + size_t(sx) * 4;
+            std::memcpy(out + size_t(x) * 4, p, 4);
             if (bpp == 4) {
                 std::memcpy(line + size_t(x) * 4, p, 4);
             } else {
@@ -489,9 +485,9 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
             }
         }
     }
+    gpu::PublishMovie(dest.data, picture_px.data(), dest.width, dest.height);
     gpu::MarkDirty(layer.header);
     g_movie_hdr.store(layer.header, std::memory_order_release);
-    g_movie_ms.store(SteadyMs(), std::memory_order_relaxed);
     // Logos run with the title blocked inside the player, so nothing else presents. A career clip
     // runs while the loading screen swaps; that present shows the frame, and a second one flickers.
     bool game = SteadyMs() - g_game_ms.load(std::memory_order_relaxed) < 80;
@@ -792,10 +788,9 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     }
     Walk(Dev(kDevPush));
     if (!flip) {
-        gpu::Surface front = g_state.rt.data ? g_state.rt : SurfaceOf(g_buffers[1]);
-        gpu::Surface movie;
-        if (MovieOnScreen(movie)) front = movie;
-        if (g_backend) g_backend->Present(front);
+        // The movie is drawn over this picture. Presenting the movie surface instead left the
+        // loading screen up, bolt and all, while the clip's audio played.
+        if (g_backend) g_backend->Present(g_state.rt.data ? g_state.rt : SurfaceOf(g_buffers[1]));
         app::Pace();
     }
     if (flip) {

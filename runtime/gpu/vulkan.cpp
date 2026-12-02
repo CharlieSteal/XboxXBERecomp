@@ -678,6 +678,7 @@ private:
     bool EnsureOutTargets();
     void DrawHdr10Frame(Target* t, Image& bb);
     void BlitFrame(Target& t);
+    Image* movie_layer_ = nullptr;
     void RenderUi();
     void PresentImage(uint32_t index);
     void ResetFrame();
@@ -2979,6 +2980,11 @@ bool VulkanBackend::Acquire(VkSemaphore acquired, uint32_t& index) {
 
 void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     if (t) Transition(t->img, kReadOnly);
+    Image movie{};
+    std::vector<uint8_t> px;
+    uint32_t mw = 0, mh = 0;
+    bool over = t && TakeMovie(t->data, px, mw, mh) && CreatePixelTexture(px, mw * 4, mw, mh, movie);
+    movie_layer_ = over ? &movie : nullptr;
     Image& bb = swap_images_[index];
     // what the image held is not kept
     bb.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2990,6 +2996,8 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
             ClearImage(bb);
         }
         Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        movie_layer_ = nullptr;
+        if (over) Retire(movie);
         return;
     }
     BeginRendering(&bb, nullptr);
@@ -2998,6 +3006,8 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     VkClearRect all{{{0, 0}, {bb_w_, bb_h_}}, 0, 1};
     vkCmdClearAttachments(Cmd(), 1, &black, 1, &all);
     if (t) BlitFrame(*t);
+    movie_layer_ = nullptr;
+    if (over) Retire(movie);
     RenderUi();
     Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
@@ -3042,6 +3052,12 @@ void VulkanBackend::BlitFrame(Target& t) {
     SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
     Blit(t.img.view, uv, {.gamma = gamma_});
+    if (!movie_layer_) return;
+    TargetBase crop;
+    crop.gw = movie_layer_->w;
+    crop.gh = movie_layer_->h;
+    FrameUv(crop, uv);
+    Blit(movie_layer_->view, uv, {.gamma = gamma_});
 }
 
 void VulkanBackend::RenderUi() {

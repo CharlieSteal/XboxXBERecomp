@@ -4,9 +4,11 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <vector>
 
 #include "app/app.h"
@@ -266,6 +268,41 @@ void FrameUv(const TargetBase& t, float uv[4]) {
     uv[1] = kInset;
     uv[2] = 1.0f - 2.0f * kInset;
     uv[3] = 1.0f - 2.0f * kInset;
+}
+
+namespace {
+
+struct MoviePic {
+    std::mutex mu;
+    std::vector<uint8_t> bgra;
+    uint32_t data = 0, width = 0, height = 0;
+    int64_t ms = 0;
+} g_movie;
+
+int64_t MovieMsNow() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+}  // namespace
+
+void PublishMovie(uint32_t data, const uint8_t* bgra, uint32_t width, uint32_t height) {
+    if (!data || !bgra || !width || !height) return;
+    std::lock_guard lock(g_movie.mu);
+    g_movie.data = data;
+    g_movie.width = width;
+    g_movie.height = height;
+    g_movie.bgra.assign(bgra, bgra + size_t(width) * height * 4);
+    g_movie.ms = MovieMsNow();
+}
+
+bool TakeMovie(uint32_t presenting, std::vector<uint8_t>& bgra, uint32_t& width, uint32_t& height) {
+    std::lock_guard lock(g_movie.mu);
+    if (!g_movie.data || presenting == g_movie.data || MovieMsNow() - g_movie.ms > 200) return false;
+    bgra = g_movie.bgra;
+    width = g_movie.width;
+    height = g_movie.height;
+    return width && height && bgra.size() >= size_t(width) * height * 4;
 }
 
 uint64_t MemSig(uint32_t data, uint32_t total) {

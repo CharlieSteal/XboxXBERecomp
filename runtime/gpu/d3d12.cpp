@@ -2307,6 +2307,17 @@ void D3D12Backend::BlitFrame(Target& t) {
     binds_ = {};
     Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Blit(t.res.Get(), t.fmt, uv, {.gamma = gamma_});
+    std::vector<uint8_t> movie;
+    uint32_t mw = 0, mh = 0;
+    if (!TakeMovie(t.data, movie, mw, mh)) return;
+    ComPtr<ID3D12Resource> tex = CreatePixelTexture(movie, mw * 4, mw, mh);
+    if (!tex) return;
+    TargetBase crop;
+    crop.gw = mw;
+    crop.gh = mh;
+    FrameUv(crop, uv);
+    Blit(tex.Get(), kBgra, uv, {.gamma = gamma_});
+    CurrentFrame().garbage.push_back(tex);
 }
 
 void D3D12Backend::RenderUi() {

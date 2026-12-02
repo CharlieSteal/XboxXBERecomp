@@ -1861,6 +1861,16 @@ void D3D11Backend::BlitFrame(Target& t) {
     ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetScissorRects(1, &scissor);
     Blit(t.srv.Get(), uv, {.gamma = gamma_});
+    std::vector<uint8_t> movie;
+    uint32_t mw = 0, mh = 0;
+    if (!TakeMovie(t.data, movie, mw, mh)) return;
+    ComPtr<ID3D11ShaderResourceView> srv = CreatePixelTexture(movie, mw * 4, mw, mh);
+    if (!srv) return;
+    TargetBase crop;
+    crop.gw = mw;
+    crop.gh = mh;
+    FrameUv(crop, uv);
+    Blit(srv.Get(), uv, {.gamma = gamma_});
 }
 
 void D3D11Backend::RenderUi() {

@@ -250,6 +250,9 @@ std::vector<uint8_t> LatchCpuChanges(TargetBase& t);
 uint64_t TargetMapKey(uint32_t data, bool depth);
 // origin and size of the picture inside the overscan, for a present onto the full host quad
 void FrameUv(const TargetBase& t, float uv[4]);
+// the latest movie picture, drawn over a present that is not the movie surface itself
+void PublishMovie(uint32_t data, const uint8_t* bgra, uint32_t width, uint32_t height);
+bool TakeMovie(uint32_t presenting, std::vector<uint8_t>& bgra, uint32_t& width, uint32_t& height);
 RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1);
 RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h);
 

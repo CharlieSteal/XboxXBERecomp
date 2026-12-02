@@ -127,6 +127,7 @@ public:
     }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
+        std::lock_guard lock(prod_);
         auto t = Clock::now();
         SendState(s);
         Cmd c{Op::Draw};
@@ -149,6 +150,7 @@ public:
     }
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) override {
+        std::lock_guard lock(prod_);
         auto t = Clock::now();
         SendState(s);
         Cmd c{Op::Clear};
@@ -171,6 +173,7 @@ public:
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
               float src_kx, float src_ky) override {
+        std::lock_guard lock(prod_);
         auto t = Clock::now();
         Cmd c{Op::Copy};
         c.a = count;
@@ -191,19 +194,26 @@ public:
 
     void Present(const Surface& front) override {
         auto t = Clock::now();
-        Cmd c{Op::Present};
-        c.s1 = front;
-        c.s1.header = Header(front.header);
-        cur_->cmds.push_back(c);
-        Use(front.header);
-        uint64_t id = Submit();
+        uint64_t id, prev, shown;
+        {
+            // Wait sits out here. Holding this across it deadlocks a second caller that already has the device lock,
+            // which the swap-chain wait needs the window thread to service.
+            std::lock_guard lock(prod_);
+            Cmd c{Op::Present};
+            c.s1 = front;
+            c.s1.header = Header(front.header);
+            cur_->cmds.push_back(c);
+            Use(front.header);
+            id = Submit();
+            prev = last_present_;
+            shown = presents_++;
+            last_present_ = id;
+        }
         g_perf_capture_ns += Ns(t);
         // the title records one frame while the one before it draws, on the GPU too: a GPU bound frame rate then paces
         // the game like a frame rate cap, and the frame times the game measures match the frames shown
-        Wait(last_present_, WaitFor::Frame, nullptr);
-        if (presents_) inner_->WaitGpuFrame(presents_ - 1);
-        presents_++;
-        last_present_ = id;
+        Wait(prev, WaitFor::Frame, nullptr);
+        if (shown) inner_->WaitGpuFrame(shown - 1);
         if (!live_) return;
         if (inner_->Lost()) {
             Recover();
@@ -212,9 +222,13 @@ public:
         }
     }
 
-    void Sync(uint32_t data, uint32_t) override { ReadBack(data, false); }
+    void Sync(uint32_t data, uint32_t) override {
+        std::lock_guard lock(prod_);
+        ReadBack(data, false);
+    }
 
     void SyncLate(uint32_t data) override {
+        std::lock_guard lock(prod_);
         if (!inner_->DeliverLate(data)) {
             if (diag::Perf()) LOG_FIRST(16, "render thread: no finished copy of %08X for a NOOVERWRITE lock, reading it back now", data);
             written_.insert(data);
@@ -226,32 +240,43 @@ public:
     }
 
     void Flush() override {
+        std::lock_guard lock(prod_);
         cur_->cmds.push_back(Cmd{Op::Flush});
         Wait(Submit(), WaitFor::Flush, "flush");
     }
 
     void SetGamma(const uint8_t* ramp) override {
+        std::lock_guard lock(prod_);
         ramp_.assign(ramp, ramp + 768);
         Cmd c{Op::Gamma};
         c.data = Put(ramp, 768);
         cur_->cmds.push_back(c);
     }
 
-    void ClearReport() override { cur_->cmds.push_back(Cmd{Op::ClearReport}); }
+    void ClearReport() override {
+        std::lock_guard lock(prod_);
+        cur_->cmds.push_back(Cmd{Op::ClearReport});
+    }
     void GetReport(uint32_t report) override {
+        std::lock_guard lock(prod_);
         Cmd c{Op::GetReport};
         c.a = report;
         cur_->cmds.push_back(c);
     }
 
-    uint32_t Fence() override { return uint32_t(cur_->id); }
+    uint32_t Fence() override {
+        std::lock_guard lock(prod_);
+        return uint32_t(cur_->id);
+    }
     bool FencePending(uint32_t fence) override { return fence > done_.load(); }
     void WaitFence(uint32_t fence) override { Wait(fence, WaitFor::Fence, "fence"); }
     bool Busy(uint32_t resource) override {
+        std::lock_guard lock(prod_);
         auto it = last_use_.find(resource);
         return it != last_use_.end() && it->second > done_.load();
     }
     void WaitResource(uint32_t resource) override {
+        std::lock_guard lock(prod_);
         auto it = last_use_.find(resource);
         if (it != last_use_.end()) Wait(it->second, WaitFor::Resource, "resource");
     }
@@ -260,6 +285,7 @@ private:
     // on the title's thread with the render thread idle: the title's own calls to inner_ (DeliverLate, WaitGpuFrame)
     // are on this thread too
     void SwapRenderer() {
+        std::lock_guard lock(prod_);
         app::Renderer want = Renderer(app::Get().renderer);
         app::Renderer was = renderer_;
         Wait(Submit(), WaitFor::Flush, nullptr);
@@ -300,6 +326,7 @@ private:
 
     // the same renderer again only when none of the others starts
     void Recover() {
+        std::lock_guard lock(prod_);
         app::Renderer lost = renderer_;
         LOGE("Renderer: %s lost the GPU", app::RendererName(lost));
         Wait(Submit(), WaitFor::Flush, nullptr);
@@ -525,11 +552,18 @@ private:
         switch (c.op) {
             case Op::State: {
                 uint8_t* s = reinterpret_cast<uint8_t*>(&state_);
-                for (const uint8_t* p = data; p < data + c.size;) {
+                const uint8_t* end = data + c.size;
+                for (const uint8_t* p = data; p + 8 <= end;) {
                     uint32_t head[2];
                     std::memcpy(head, p, 8);
-                    std::memcpy(s + head[0], p + 8, head[1]);
-                    p += 8 + head[1];
+                    size_t off = head[0], n = head[1];
+                    // a torn batch used to walk off this copy and take the process down mid-movie
+                    if (n > sizeof(state_) || off > sizeof(state_) - n || p + 8 + n > end) {
+                        LOGE("render thread: state update %zu bytes at %zu is outside the record", n, off);
+                        break;
+                    }
+                    std::memcpy(s + off, p + 8, n);
+                    p += 8 + n;
                 }
                 if (c.vs >= 0) state_.vs = b.vs[size_t(c.vs)];
                 if (c.ps >= 0) state_.ps = b.ps[size_t(c.ps)];
@@ -583,6 +617,8 @@ private:
     // the render thread
     State state_;
 
+    // The title's draw thread and a movie thread both call in. cur_ and sent_ are one batch at a time.
+    std::mutex prod_;
     std::mutex m_;
     std::condition_variable cv_, done_cv_;
     std::deque<Batch*> queue_;

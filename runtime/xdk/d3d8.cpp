@@ -375,6 +375,28 @@ void VerticalBlank(X86Context& ctx) {
     }
 }
 
+// The movie thread and the title's draw thread both reach the renderer. A career clip plays while the
+// loading screen is still swapping, so the two presents used to alternate (the clip, then the loading
+// icon) and to tear the render thread's command batch. The latest frame is published here. While the
+// title is swapping, its present shows that frame and the movie thread does not present of its own.
+std::atomic<uint32_t> g_movie_hdr{0};
+std::atomic<int64_t> g_movie_ms{0};
+std::atomic<int64_t> g_game_ms{0};
+
+int64_t SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void NoteGameFrame() { g_game_ms.store(SteadyMs(), std::memory_order_relaxed); }
+
+bool MovieOnScreen(gpu::Surface& out) {
+    uint32_t hdr = g_movie_hdr.load(std::memory_order_acquire);
+    if (!hdr || SteadyMs() - g_movie_ms.load(std::memory_order_relaxed) > 200) return false;
+    out = SurfaceOf(hdr);
+    return out.header != 0;
+}
+
 }  // namespace
 
 gpu::State& State() { return g_state; }
@@ -432,15 +454,19 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
     // title's viewport. The hardware overlay is its own layer, so those rows never enter the
     // colour buffer. A television crops them as overscan. Writing them into the picture left
     // the last frame there after the movie, because the title does not draw that overscan again.
-    static uint32_t scratch = 0;
+    // Two surfaces: the title's present can upload one while the movie thread fills the other.
+    static uint32_t scratch[2] = {};
     static uint32_t scratch_w = 0, scratch_h = 0, scratch_fmt = 0;
-    if (!scratch || scratch_w != fb.width || scratch_h != fb.height || scratch_fmt != fb.format) {
-        scratch = NewSurface(fb.width, fb.height, fb.format, bpp);
+    if (!scratch[0] || scratch_w != fb.width || scratch_h != fb.height || scratch_fmt != fb.format) {
+        scratch[0] = NewSurface(fb.width, fb.height, fb.format, bpp);
+        scratch[1] = NewSurface(fb.width, fb.height, fb.format, bpp);
         scratch_w = fb.width;
         scratch_h = fb.height;
         scratch_fmt = fb.format;
+        g_movie_hdr.store(0, std::memory_order_relaxed);
     }
-    layer = SurfaceOf(scratch);
+    uint32_t shown = g_movie_hdr.load(std::memory_order_relaxed);
+    layer = SurfaceOf(scratch[shown == scratch[0] ? 1 : 0]);
     gpu::TextureDesc dest;
     if (!gpu::DescribeSurface(layer, dest) || !dest.data || !dest.pitch) return;
     uint8_t* dst = static_cast<uint8_t*>(HostPtr(dest.data));
@@ -464,7 +490,12 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
         }
     }
     gpu::MarkDirty(layer.header);
-    backend = g_backend.get();
+    g_movie_hdr.store(layer.header, std::memory_order_release);
+    g_movie_ms.store(SteadyMs(), std::memory_order_relaxed);
+    // Logos run with the title blocked inside the player, so nothing else presents. A career clip
+    // runs while the loading screen swaps; that present shows the frame, and a second one flickers.
+    bool game = SteadyMs() - g_game_ms.load(std::memory_order_relaxed) < 80;
+    backend = game ? nullptr : g_backend.get();
     }
     // Present waits on the swap chain. Holding the device lock across that wait stalls
     // anything the window thread needs from the device, and the picture never advances.
@@ -738,6 +769,7 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     // flags 0 is the library's default, which it turns into 5. Bit 2 (value 4) is the flip.
     // This frame draws the menu, calls Swap(2) while that picture is still the render target, then
     // clears and draws two scanlines before Swap(4). Showing the flip presents those scanlines.
+    NoteGameFrame();
     uint32_t flags = a[0] ? a[0] : 5;
     bool flip = flags & 4;
     if (!flip) app::SplashFirstFrame();
@@ -760,7 +792,10 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     }
     Walk(Dev(kDevPush));
     if (!flip) {
-        if (g_backend) g_backend->Present(g_state.rt.data ? g_state.rt : SurfaceOf(g_buffers[1]));
+        gpu::Surface front = g_state.rt.data ? g_state.rt : SurfaceOf(g_buffers[1]);
+        gpu::Surface movie;
+        if (MovieOnScreen(movie)) front = movie;
+        if (g_backend) g_backend->Present(front);
         app::Pace();
     }
     if (flip) {

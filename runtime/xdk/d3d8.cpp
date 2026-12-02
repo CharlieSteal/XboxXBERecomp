@@ -382,6 +382,8 @@ void VerticalBlank(X86Context& ctx) {
 // title is swapping, its present shows that frame and the movie thread does not present of its own.
 std::atomic<uint32_t> g_movie_hdr{0};
 std::atomic<int64_t> g_game_ms{0};
+gpu::Surface g_shown{};
+bool g_shown_ok = false;
 
 int64_t SteadyMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -488,6 +490,8 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
     gpu::PublishMovie(dest.data, picture_px.data(), dest.width, dest.height);
     gpu::MarkDirty(layer.header);
     g_movie_hdr.store(layer.header, std::memory_order_release);
+    g_shown = layer;
+    g_shown_ok = true;
     // Logos run with the title blocked inside the player, so nothing else presents. A career clip
     // runs while the loading screen swaps; that present shows the frame, and a second one flickers.
     bool game = SteadyMs() - g_game_ms.load(std::memory_order_relaxed) < 80;
@@ -496,6 +500,21 @@ void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
     // Present waits on the swap chain. Holding the device lock across that wait stalls
     // anything the window thread needs from the device, and the picture never advances.
     if (backend) backend->Present(layer);
+}
+
+// The play loop does not present while it is waiting out a long picture. Show the one already
+// up, without building it again, so the screen keeps a normal frame time.
+void PumpMovie() {
+    if (SteadyMs() - g_game_ms.load(std::memory_order_relaxed) < 80) return;
+    gpu::Surface layer{};
+    gpu::Backend* backend = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        if (!g_shown_ok || !g_backend) return;
+        layer = g_shown;
+        backend = g_backend.get();
+    }
+    backend->Present(layer);
 }
 
 }  // namespace d3d

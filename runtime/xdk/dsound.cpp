@@ -914,7 +914,19 @@ float F32(uint32_t v) {
     return f;
 }
 
+void SetLevelImpl(uint32_t obj, float gain) {
+    if (!obj) return;
+    // 0x15B6F0: at or below 0.0001 is silence, above 1 is full, otherwise 2000 * log10
+    int32_t mb = gain <= 0.0001f ? -10000 : int32_t(std::lround(2000.0 * std::log10(std::min(gain, 1.0f))));
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (Voice* v = Find(obj)) v->volume = Db(mb);
+}
+
 }  // namespace
+
+namespace dsound {
+void SetLevel(uint32_t obj, float gain) { SetLevelImpl(obj, gain); }
+}  // namespace dsound
 
 // device
 

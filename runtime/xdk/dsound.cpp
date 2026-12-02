@@ -809,11 +809,17 @@ void SetBins(Voice& v, uint32_t mixbins) {
     }
     v.nbins = uint8_t(n);
 }
-// volumes only, the bins stay
+// volumes, and any bin the title names that this voice does not already play
 void SetBinVolumes(Voice& v, uint32_t mixbins) {
     if (!mixbins) return;
-    uint32_t n = std::min<uint32_t>(R32(mixbins), 32), pairs = R32(mixbins + 4);
-    for (uint32_t i = 0; i < n; i++) v.bin_mb[R32(pairs + i * 8) & 31] = int32_t(R32(pairs + i * 8 + 4));
+    uint32_t n = std::min<uint32_t>(R32(mixbins), 8), pairs = R32(mixbins + 4);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t b = R32(pairs + i * 8) & 31;
+        v.bin_mb[b] = int32_t(R32(pairs + i * 8 + 4));
+        bool have = false;
+        for (uint32_t s = 0; s < v.nbins; s++) have |= v.bin[s] == b;
+        if (!have && v.nbins < 8) v.bin[v.nbins++] = uint8_t(b);
+    }
 }
 // The library copies only the dwords whose flag is set: 1 [1], 2 [2], 4 [3,4], 8 [5,6], 0x10 [7,8], 0x20 [9],
 // 0x40 [10,11], 0x80 [12,13]

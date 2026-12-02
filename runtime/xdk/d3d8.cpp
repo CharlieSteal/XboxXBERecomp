@@ -231,6 +231,9 @@ void SyncDeferred() {
     for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) g_state.rs[i] = R32(kRenderState + i * 4);
     for (int s = 0; s < 4; s++)
         for (uint32_t i = 0; i < gpu::kTssBumpEnvMat00; i++) g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + i) * 4);
+    // TextureFactor is not hooked. The original stores it in the render-state table, and the shadow
+    // wash blends by that alpha. Left at 0, dest * src_alpha paints the volume solid black.
+    g_state.rs[gpu::kRsTextureFactor] = R32(kRenderState + gpu::kRsTextureFactor * 4);
 }
 
 float ZScale(const gpu::Surface& zs) {

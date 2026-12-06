@@ -778,12 +778,38 @@ HLE_STDCALL(D3DDevice_GetDepthStencilSurface2, 0) {
 
 namespace {
 std::atomic<uint32_t> g_presents{0};
+
+// Olde Tyme keeps bits 0 and 9 set in the menus, where no filter quad is drawn.
+// The present pass binds combiner 0x21A000 only after a race world is loaded.
+bool SepiaFilterDue() {
+    if ((R32(0x22B838) & 0x201u) != 0x201u) return false;
+    if (R32(0x2BED4C) != 0) return true;
+    return *static_cast<uint8_t*>(HostPtr(0x22B674)) != 0;
+}
+
+// One line when the feat mask or the world-loaded pair changes. The shader flips every
+// present during a race, so it is printed but not part of the change check.
+void NoteOlde(bool flip) {
+    (void)flip;
+    uint32_t bits = R32(0x22B838);
+    uint32_t world = R32(0x2BED4C);
+    uint32_t loaded = *static_cast<uint8_t*>(HostPtr(0x22B674));
+    uint32_t tag = bits ^ (world << 1) ^ (loaded << 17);
+    static uint32_t last = 0;
+    static bool seen = false;
+    if (seen && tag == last) return;
+    seen = true;
+    last = tag;
+    uint32_t dev = R32(kDevicePtr);
+    uint32_t shader = dev ? R32(dev + 0x92C) : 0;
+    LOGR("olde: flags %08X world %08X loaded %u shader %08X", bits, world, loaded, shader);
+}
 }  // namespace
 
 HLE_STDCALL(D3DDevice_Swap, 1) {
     // flags 0 is the library's default, which it turns into 5. Bit 2 (value 4) is the flip.
-    // This frame draws the menu, calls Swap(2) while that picture is still the render target, then
-    // clears and draws two scanlines before Swap(4). Showing the flip presents those scanlines.
+    // The frame calls Swap(2) while the picture is still the render target, draws one quad, then
+    // Swap(4). That quad is scanlines, except Olde Tyme Racyng, whose combiner is the sepia pass.
     NoteGameFrame();
     uint32_t flags = a[0] ? a[0] : 5;
     bool flip = flags & 4;
@@ -806,7 +832,13 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         }
     }
     Walk(Dev(kDevPush));
-    if (!flip) {
+    NoteOlde(flip);
+    // The filter quad is drawn after this non-flip Swap and shown by the flip. Hold the
+    // present only when that quad is actually coming; every other frame still presents once.
+    uint32_t dev = R32(kDevicePtr);
+    bool due = SepiaFilterDue();
+    bool sepia = flip && due && dev && R32(dev + 0x92C) == 0x21A000u;
+    if ((!flip && !due) || sepia) {
         // The movie is drawn over this picture. Presenting the movie surface instead left the
         // loading screen up, bolt and all, while the clip's audio played.
         if (g_backend) g_backend->Present(g_state.rt.data ? g_state.rt : SurfaceOf(g_buffers[1]));
@@ -1362,10 +1394,18 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 
 // drawing
 
+// Combiner 0x21A000 (Olde Tyme) reads stage 0 and replaces the picture. The guest never binds the
+// color buffer there, so the draw samples a copy of it.
+static void ArmColorRead() {
+    const uint32_t* d = g_state.ps ? g_state.ps->def : nullptr;
+    g_state.read_color = d && d[34] == 0xC8C10000u && d[43] == 0x00FFFFB2u && (d[54] & 0x1Fu) == 1u ? 1u : 0u;
+}
+
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
     SyncDeferred();
+    ArmColorRead();
     if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
     return 0;
 }
@@ -1374,6 +1414,7 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
     SyncDeferred();
+    ArmColorRead();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     return 0;
@@ -1410,6 +1451,7 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
 void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride, const uint16_t* indices = nullptr) {
     if (!g_backend || !count || !stride) return;
     SyncDeferred();
+    ArmColorRead();
     // indexed: count is of indices, the ring takes the vertices up to the highest one
     uint32_t used = indices ? *std::max_element(indices, indices + count) + 1u : count;
     auto stream = g_state.streams[0];

@@ -440,7 +440,9 @@ std::string TexFetch(const PixelKey& k, int i) {
     switch (mode) {
         // PS_TEXTUREMODES: 1 project2d, 2 project3d, 3 cubemap, 4 passthru, 5 clipplane, 6 and 7 bumpenvmap, 9 dot_st, 0xA dot_zw, 0xD dot_str_3d, 0xE dot_str_cube, 0xF dpndnt_ar, 0x10 dpndnt_gb, 0x11 dotproduct
         case 0: return put("float4(0,0,0,1)");
-        case 1: return t.shadow ? depth("0") : put(sample2(F("%s.xy / %s.w", q, q)));
+        case 1:
+            if (t.flags & kTexScreen) return put(F("tex%d.Sample(smp%d, i.pos.xy / texsize[%d].xy)", i, i, i));
+            return t.shadow ? depth("0") : put(sample2(F("%s.xy / %s.w", q, q)));
         case 2: return t.shadow ? depth(F("%s.z / %s.w", q, q)) : put(sample3(F("%s.xyz / %s.w", q, q)));
         case 3: return put(sample3(tc + ".xyz"));
         case 4: return put(tc);

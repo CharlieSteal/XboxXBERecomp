@@ -528,7 +528,10 @@ void FillCombinerConstants(const State& s, DrawConstants& c) {
 void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c) {
     for (int i = 0; i < 4; i++) {
         TextureDesc d;
-        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, d, stages, c);
+        if (stages.host_w[i] > 0) {
+            c.texsize[i][0] = stages.host_w[i];
+            c.texsize[i][1] = stages.host_h[i];
+        } else if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, d, stages, c);
         if (stages.rt[i]) c.rtshift[i] = rt_shift;
         const auto& t = s.tss[size_t(i)];
         c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);

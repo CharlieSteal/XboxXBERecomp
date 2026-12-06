@@ -979,6 +979,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindTexture(const State& s, int stage, D
     stages.wide[stage] = 0;
     stages.levels[stage] = 1;
     TextureDesc d;
+    if (ColorReadStage(s, stage, draw_rt_, stages, d)) return BindTargetTexture(s, stage, d, *draw_rt_, stages);
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return nullptr;
     const FormatInfo& fi = Format(d.format);
     info.kind = TextureKind(d);

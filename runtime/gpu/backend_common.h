@@ -168,7 +168,23 @@ struct StageInfo {
     bool rt[4] = {};            // stage samples a render target
     float k[4] = {1, 1, 1, 1};  // Extension::Sample's k
     float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
+    float host_w[4] = {};       // kTexScreen: host pixels the stage is sampled across, else 0
+    float host_h[4] = {};
 };
+
+// Stage 0 of a read_color draw samples a copy of the color target. Fills d for BindTargetTexture.
+inline bool ColorReadStage(const State& s, int stage, const TargetBase* rt, StageInfo& stages, TextureDesc& d) {
+    if (stage != 0 || !s.read_color || !rt || rt->depth || !rt->w || !rt->h || !rt->gw || !rt->gh) return false;
+    stages.info[0].flags = uint8_t(stages.info[0].flags | kTexScreen);
+    stages.host_w[0] = float(rt->w);
+    stages.host_h[0] = float(rt->h);
+    d = {};
+    d.width = rt->gw;
+    d.height = rt->gh;
+    d.depth = 1;
+    d.levels = 1;
+    return true;
+}
 
 // a smaller depth surface's console size, above the address bits
 constexpr int kKeyWidthShift = 34;

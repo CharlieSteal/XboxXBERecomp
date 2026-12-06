@@ -19,6 +19,7 @@
 #include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
+#include "app/guest_dump.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -38,7 +39,7 @@ bool g_apply_posted = false;  // a display apply is waiting in the queue or runn
 
 // crash dump in CrashDumps beside the exe
 LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
-    // the dump holds no guest memory: the guest registers and return addresses go to the log
+    // guest registers and return addresses go to the log; committed guest pages go into the dump
     if (kernel::Thread* t = kernel::Current(); e && t && t->ctx) {
         auto* r = e->ExceptionRecord;
         LOGE("exception %08lX at %p on guest thread %X", r->ExceptionCode, r->ExceptionAddress, t->id);
@@ -58,11 +59,29 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
              t.wSecond);
     HANDLE f = CreateFileW((dir / name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return EXCEPTION_CONTINUE_SEARCH;
+    // collected only on this path, so a frame pays nothing. committed pages only,
+    // which drops the untouched reservation and the write-combined alias of physical RAM
+    GuestDumpState guest;
+    uint64_t guest_bytes = 0;
+    try {
+        guest.ranges = GuestCommittedRanges(kernel::g_base, [](void* addr, MEMORY_BASIC_INFORMATION& info) {
+            return VirtualQuery(addr, &info, sizeof(info));
+        });
+        for (const GuestDumpRange& range : guest.ranges) guest_bytes += range.size;
+    } catch (...) {
+        guest.ranges.clear();
+        guest_bytes = 0;
+    }
+    if (guest_bytes) LOGE("crash dump: guest memory %llu bytes", (unsigned long long)guest_bytes);
     MINIDUMP_EXCEPTION_INFORMATION info{GetCurrentThreadId(), e, FALSE};
-    MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f,
-                      MINIDUMP_TYPE(MiniDumpWithDataSegs | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
-                                    MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory),
-                      e ? &info : nullptr, nullptr, nullptr);
+    MINIDUMP_CALLBACK_INFORMATION cb{};
+    cb.CallbackRoutine = GuestDumpCallback;
+    cb.CallbackParam = &guest;
+    if (!MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f,
+                           MINIDUMP_TYPE(MiniDumpWithDataSegs | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
+                                         MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory),
+                           e ? &info : nullptr, nullptr, guest.ranges.empty() ? nullptr : &cb))
+        LOGE("crash dump: MiniDumpWriteDump failed %lu", GetLastError());
     CloseHandle(f);
     logx::Flush();
     return EXCEPTION_CONTINUE_SEARCH;

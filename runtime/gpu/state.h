@@ -185,6 +185,8 @@ struct State {
     uint32_t light_enable = 0;                         // bit per light
     float ss_offset_x = 0, ss_offset_y = 0;
     float zscale = 16777215.0f;  // depth buffer units per 1.0
+    // the draw's stage 0 samples a copy of the color target (Olde Tyme's combiner)
+    uint32_t read_color = 0;
 };
 
 }  // namespace gpu

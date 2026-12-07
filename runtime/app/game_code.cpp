@@ -21,6 +21,7 @@
 #include <toml++/toml.hpp>
 
 #include "app/app.h"
+#include "common/palette.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "hook_exports.h"
@@ -55,12 +56,13 @@ constexpr wchar_t kLinkFlags[] = L"/dll /noentry /nodefaultlib /machine:x64 /opt
 constexpr uint64_t kJobMemory = 512ull << 20;  // a compiler's peak on the biggest file is about half of this
 constexpr uint64_t kDiskNeeded = 1ull << 30;    // both images' sources, objects and DLLs, with room to spare
 
-// the window's colours
-constexpr COLORREF kBackground = RGB(10, 11, 10);
-constexpr COLORREF kText = RGB(227, 232, 219);
-constexpr COLORREF kDim = RGB(145, 153, 138);
-constexpr COLORREF kBarEmpty = RGB(28, 33, 26);
-constexpr COLORREF kBarFull = RGB(145, 158, 130);
+// the same metal and stencil as the F10 panel. The bar is the green-grey plate.
+// The logo red and yellow are not used on this window.
+constexpr COLORREF kBackground = palette::Bgr(palette::kMetalDark);
+constexpr COLORREF kText = palette::Bgr(palette::kStencil);
+constexpr COLORREF kDim = palette::Bgr(palette::kGunmetal);
+constexpr COLORREF kBarEmpty = palette::Bgr(palette::kMetal);
+constexpr COLORREF kBarFull = palette::Bgr(palette::kChrome);
 
 enum class Stage { Translating, Compiling, Linking, Ready };
 

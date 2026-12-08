@@ -1233,7 +1233,7 @@ KERNEL_EXPORT(29, ExSaveNonVolatileSetting, 4) {
 
 // settings and hardware
 
-// widescreen (a 4:3 output plays the console's 4:3), 480p
+// widescreen bit from the Display aspect option, plus 480p. The game lays its menus out from this.
 static uint32_t VideoFlags() { return (app::Widescreen() ? 0x00010000 : 0) | 0x00080000; }
 
 KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {

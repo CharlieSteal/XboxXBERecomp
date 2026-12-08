@@ -34,6 +34,7 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/backend_common.h"
+#include "gpu/smaa_textures.h"
 #include "gpu/ext.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
@@ -276,7 +277,15 @@ private:
     void Pass(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3D12_CPU_DESCRIPTOR_HANDLE rh, uint32_t w,
               uint32_t h, ID3D12Resource* const src[3], const DXGI_FORMAT fmt[3], const float p[8],
               float blend) override;
-    ID3D12PipelineState* EnsurePassPipeline(const char* hlsl, const char* entry, DXGI_FORMAT rtv, float blend);
+    ID3D12PipelineState* EnsurePassPipeline(const char* hlsl, const char* entry, DXGI_FORMAT rtv, float blend,
+                                            const char* vs = "vs");
+    ID3D12Resource* Antialias(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool EnsureAaLookups();
+    bool EnsureAaLookup(ComPtr<ID3D12Resource>& dst, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, uint32_t w,
+                        uint32_t h, uint32_t bpp, const uint8_t* data);
+    bool EnsureAaTarget(int i, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool AaPass(const char* hlsl, const char* vs, const char* ps, int target, uint32_t w, uint32_t h,
+                ID3D12Resource* const src[3], const DXGI_FORMAT fmt[3]);
     // Draw, in call order, each callee right after its caller
     bool DepthCopy(const State& s);
     ID3D12PipelineState* EnsureDepthCopyPipeline();
@@ -490,6 +499,22 @@ private:
     uint32_t guest_h_ = 480;
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE frame_rtv_{};
+    struct AaTex {
+        ComPtr<ID3D12Resource> res;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+    };
+    AaTex aa_[4];
+    ComPtr<ID3D12DescriptorHeap> aa_rtv_;
+    UINT aa_rtv_inc_ = 0;
+    ComPtr<ID3D12Resource> aa_area_;
+    ComPtr<ID3D12Resource> aa_search_;
+    D3D12_RESOURCE_STATES aa_area_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
+    D3D12_RESOURCE_STATES aa_search_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
+    uint32_t aa_w_ = 0;
+    uint32_t aa_h_ = 0;
+    DXGI_FORMAT aa_fmt_ = DXGI_FORMAT_UNKNOWN;
     float scale_ = 1.0f;
     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
     struct Late {
@@ -1194,13 +1219,14 @@ ID3D12PipelineState* D3D12Backend::EnsureBlitPipeline(DXGI_FORMAT rtv, bool over
 
 // Pass's pipeline for the shader, kept in blit_psos_; null when it can't be made
 ID3D12PipelineState* D3D12Backend::EnsurePassPipeline(const char* hlsl, const char* entry, DXGI_FORMAT rtv,
-                                                      float blend) {
+                                                      float blend, const char* vs_entry) {
     uint64_t seed = uint64_t(rtv) << 1 | (blend >= 0 ? 1 : 0);
     uint64_t source_seed = Hash(hlsl, std::strlen(hlsl), seed);
+    source_seed = Hash(vs_entry, std::strlen(vs_entry), source_seed);
     auto& pso = blit_psos_[Hash(entry, std::strlen(entry), source_seed)];
     if (pso) return pso.Get();
     uint64_t h;
-    ID3DBlob* vs = Compile(hlsl, "vs", "vs_5_0", h);
+    ID3DBlob* vs = Compile(hlsl, vs_entry, "vs_5_0", h);
     ID3DBlob* ps = Compile(hlsl, entry, "ps_5_0", h);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, rtv);
@@ -2291,23 +2317,145 @@ void D3D12Backend::UploadGammaRamp() {
     cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
 }
 
+bool D3D12Backend::EnsureAaLookup(ComPtr<ID3D12Resource>& dst, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt,
+                                 uint32_t w, uint32_t h, uint32_t bpp, const uint8_t* data) {
+    if (dst) return true;
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC td = Texture2DDesc(fmt, w, h);
+    state = D3D12_RESOURCE_STATE_COPY_DEST;
+    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, state, nullptr, IID_PPV_ARGS(&dst))))
+        return false;
+    uint32_t pitch = UploadPitch(w * bpp);
+    Alloc a = Upload(uint64_t(pitch) * h, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    if (!a.cpu) return false;
+    for (uint32_t y = 0; y < h; y++) std::memcpy(a.cpu + uint64_t(y) * pitch, data + uint64_t(y) * w * bpp, w * bpp);
+    D3D12_TEXTURE_COPY_LOCATION dl{dst.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION sl{a.res, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    sl.PlacedFootprint.Offset = a.off;
+    sl.PlacedFootprint.Footprint = {fmt, w, h, 1, pitch};
+    cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+    Transition(dst.Get(), state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    return true;
+}
+
+bool D3D12Backend::EnsureAaLookups() {
+    return EnsureAaLookup(aa_area_, aa_area_state_, DXGI_FORMAT_R8G8_UNORM, 160, 560, 2, kSmaaArea) &&
+           EnsureAaLookup(aa_search_, aa_search_state_, DXGI_FORMAT_R8_UNORM, 64, 16, 1, kSmaaSearch);
+}
+
+bool D3D12Backend::EnsureAaTarget(int i, DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    if (aa_[i].res) {
+        D3D12_RESOURCE_DESC have = aa_[i].res->GetDesc();
+        if (have.Width == w && have.Height == h && have.Format == fmt) return true;
+        CurrentFrame().garbage.push_back(aa_[i].res);
+        aa_[i].res.Reset();
+    }
+    if (!aa_rtv_) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+        if (FAILED(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&aa_rtv_)))) return false;
+        aa_rtv_inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    }
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC td = Texture2DDesc(fmt, w, h);
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_CLEAR_VALUE cv{};
+    cv.Format = fmt;
+    aa_[i].state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, aa_[i].state, &cv,
+                                             IID_PPV_ARGS(&aa_[i].res))))
+        return false;
+    aa_[i].rtv = Cpu(aa_rtv_.Get(), UINT(i), aa_rtv_inc_);
+    dev_->CreateRenderTargetView(aa_[i].res.Get(), nullptr, aa_[i].rtv);
+    return true;
+}
+
+bool D3D12Backend::AaPass(const char* hlsl, const char* vs, const char* ps, int target, uint32_t w, uint32_t h,
+                          ID3D12Resource* const src[3], const DXGI_FORMAT fmt[3]) {
+    DXGI_FORMAT rtv = aa_[target].res->GetDesc().Format;
+    ID3D12PipelineState* pso = EnsurePassPipeline(hlsl, ps, rtv, -1, vs);
+    if (!pso || !aa_[target].res) return false;
+    Transition(aa_[target].res.Get(), aa_[target].state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    uint32_t slot = AllocSrvSlots(4);
+    for (int i = 0; i < 4; i++) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        ID3D12Resource* res = i < 3 && src[i] ? src[i] : src[0];
+        sv.Format = i < 3 && src[i] ? fmt[i] : fmt[0];
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        dev_->CreateShaderResourceView(res, &sv, Cpu(srv_heap_.Get(), slot + i, srv_inc_));
+    }
+    Alloc cb = Upload(256, 256);
+    float m[8] = {1.0f / float(w), 1.0f / float(h), float(w), float(h)};
+    std::memcpy(cb.cpu, m, sizeof(m));
+    D3D12_CPU_DESCRIPTOR_HANDLE rh = aa_[target].rtv;
+    cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+    SetFullViewport(w, h);
+    DrawFullScreen(pso, cb.gpu, slot);
+    bound_rt_ = bound_ds_ = nullptr;
+    return true;
+}
+
+ID3D12Resource* D3D12Backend::Antialias(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    app::AntiAlias mode = app::Get().anti_alias;
+    if (mode == app::AntiAlias::Off || !src || !w || !h) return src;
+    const DXGI_FORMAT formats[4] = {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, fmt, fmt};
+    bool same = aa_w_ == w && aa_h_ == h && aa_fmt_ == fmt && aa_[2].res;
+    if (!same) {
+        for (int i = 0; i < 4; i++)
+            if (!EnsureAaTarget(i, formats[i], w, h)) return src;
+        aa_w_ = w;
+        aa_h_ = h;
+        aa_fmt_ = fmt;
+        LOGR("d3d12: anti-alias %ux%u", w, h);
+    }
+    auto run = [&](int target, const char* hlsl, const char* vs, const char* ps, ID3D12Resource* const views[3],
+                   const DXGI_FORMAT view_fmt[3]) {
+        const float black[4] = {};
+        Transition(aa_[target].res.Get(), aa_[target].state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cl_->ClearRenderTargetView(aa_[target].rtv, black, 0, nullptr);
+        if (!AaPass(hlsl, vs, ps, target, w, h, views, view_fmt)) return false;
+        Transition(aa_[target].res.Get(), aa_[target].state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        return true;
+    };
+    if (mode == app::AntiAlias::Fxaa) {
+        ID3D12Resource* views[3] = {src, src, src};
+        DXGI_FORMAT view_fmt[3] = {fmt, fmt, fmt};
+        if (!run(3, kFxaaHlsl, "vs", "fxaa", views, view_fmt)) return src;
+        return aa_[3].res.Get();
+    }
+    if (!EnsureAaLookups()) return src;
+    ID3D12Resource* edges[3] = {src, src, src};
+    DXGI_FORMAT edge_fmt[3] = {fmt, fmt, fmt};
+    if (!run(0, SmaaSource(), "vs_edges", "smaa_edges", edges, edge_fmt)) return src;
+    ID3D12Resource* weights[3] = {aa_[0].res.Get(), aa_area_.Get(), aa_search_.Get()};
+    DXGI_FORMAT weight_fmt[3] = {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM};
+    if (!run(1, SmaaSource(), "vs_weights", "smaa_weights", weights, weight_fmt)) return src;
+    ID3D12Resource* blend[3] = {src, aa_[1].res.Get(), src};
+    DXGI_FORMAT blend_fmt[3] = {fmt, DXGI_FORMAT_R8G8B8A8_UNORM, fmt};
+    if (!run(2, SmaaSource(), "vs_blend", "smaa_blend", blend, blend_fmt)) return src;
+    return aa_[2].res.Get();
+}
+
 void D3D12Backend::BlitFrame(Target& t) {
-    // 16:9 when the console reports a widescreen display, else 4:3
-    bool wide = app::Widescreen();
-    float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
-    float w = float(bb_w_);
-    float h = float(bb_h_);
-    float vw = std::min(w, h * aspect);
-    float vh = vw / aspect;
     float uv[4];
     FrameUv(t, uv);
-    D3D12_VIEWPORT vp{(w - vw) / 2, (h - vh) / 2, vw, vh, 0, 1};
+    binds_ = {};
+    Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    // The passes draw into a target the size of the render, and they replace the viewport with that
+    // size. The window blit has to be set after, or a render larger than the window shows only its
+    // top-left on the swap chain.
+    ID3D12Resource* shown = Antialias(t.res.Get(), t.fmt, t.w, t.h);
+    // The scratch surface is the movie during playback. The 4:3 box used to cover only the
+    // last frame, which is drawn over a later present that is not this surface.
+    app::FrameFit fit = MovieSurface(t.data) ? app::FitMovie(float(bb_w_), float(bb_h_))
+                                              : app::FitFrame(float(bb_w_), float(bb_h_));
+    D3D12_VIEWPORT vp{fit.x, fit.y, fit.w, fit.h, 0, 1};
     D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     cl_->RSSetViewports(1, &vp);
     cl_->RSSetScissorRects(1, &scissor);
-    binds_ = {};
-    Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    Blit(t.res.Get(), t.fmt, uv, {.gamma = gamma_});
+    cl_->OMSetRenderTargets(1, &frame_rtv_, FALSE, nullptr);
+    Blit(shown, t.fmt, uv, {.gamma = gamma_});
     std::vector<uint8_t> movie;
     uint32_t mw = 0, mh = 0;
     if (!TakeMovie(t.data, movie, mw, mh)) return;
@@ -2317,6 +2465,9 @@ void D3D12Backend::BlitFrame(Target& t) {
     crop.gw = mw;
     crop.gh = mh;
     FrameUv(crop, uv);
+    app::FrameFit clip = app::FitMovie(float(bb_w_), float(bb_h_));
+    D3D12_VIEWPORT mvp{clip.x, clip.y, clip.w, clip.h, 0, 1};
+    cl_->RSSetViewports(1, &mvp);
     Blit(tex.Get(), kBgra, uv, {.gamma = gamma_});
     CurrentFrame().garbage.push_back(tex);
 }
@@ -2339,6 +2490,7 @@ void D3D12Backend::DrawFrame(Target* t, uint32_t bi) {
     D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), kRtvCount + bi, rtv_inc_);
     float black[4] = {0, 0, 0, 1};
     cl_->ClearRenderTargetView(rh, black, 0, nullptr);
+    frame_rtv_ = rh;
     cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     if (t) BlitFrame(*t);

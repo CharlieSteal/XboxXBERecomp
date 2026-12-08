@@ -24,6 +24,9 @@ namespace app {
 namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
+const char* kAa[] = {"off", "smaa", "fxaa"};  // by AntiAlias
+const char* kAspect[] = {"4:3", "16:9"};       // by Aspect
+const char* kFmv[] = {"stretch", "4:3"};       // by FmvAspect
 // by Renderer
 const char* kRenderers[] = {"d3d11", "d3d12", "vulkan"};
 
@@ -68,6 +71,16 @@ void Load() {
     s.render_percent = t["render_percent"].value_or(s.render_percent);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
+    std::string aa = t["anti_aliasing"].value_or(std::string(kAa[uint32_t(s.anti_alias)]));
+    for (uint32_t i = 0; i < std::size(kAa); i++)
+        if (aa == kAa[i]) s.anti_alias = AntiAlias(i);
+    std::string aspect = t["aspect"].value_or(std::string(kAspect[uint32_t(s.aspect)]));
+    for (uint32_t i = 0; i < std::size(kAspect); i++)
+        if (aspect == kAspect[i]) s.aspect = Aspect(i);
+    s.stretch = t["stretch"].value_or(s.stretch);
+    std::string fmv = t["fmv_aspect"].value_or(std::string(kFmv[uint32_t(s.fmv_aspect)]));
+    for (uint32_t i = 0; i < std::size(kFmv); i++)
+        if (fmv == kFmv[i]) s.fmv_aspect = FmvAspect(i);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.renderer = ParseRenderer(t, s.renderer);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
@@ -93,6 +106,10 @@ toml::table Table() {
                   {"render_percent", int64_t(s.render_percent)},
                   {"fps_cap", int64_t(s.fps_cap)},
                   {"vsync", s.vsync},
+                  {"anti_aliasing", kAa[uint32_t(s.anti_alias)]},
+                  {"aspect", kAspect[uint32_t(s.aspect)]},
+                  {"stretch", s.stretch},
+                  {"fmv_aspect", kFmv[uint32_t(s.fmv_aspect)]},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"custom_textures", s.custom_textures},
@@ -169,9 +186,21 @@ Mode CachedOutput() {
 }
 
 // asked per frame and per HUD quad: CachedOutput costs a monitor lookup, the registry only on a change
-bool Widescreen() {
-    Mode m = CachedOutput();
-    return m.width * 2 >= m.height * 3;  // 3:2 or wider
+bool Widescreen() { return Get().aspect == Aspect::R16x9; }
+
+FrameFit FitFrame(float window_w, float window_h) {
+    if (Get().stretch) return {0, 0, window_w, window_h};
+    float ratio = Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    float vw = std::min(window_w, window_h * ratio);
+    float vh = vw / ratio;
+    return {(window_w - vw) * 0.5f, (window_h - vh) * 0.5f, vw, vh};
+}
+
+FrameFit FitMovie(float window_w, float window_h) {
+    if (Get().fmv_aspect == FmvAspect::Stretch) return FitFrame(window_w, window_h);
+    float vw = std::min(window_w, window_h * (4.0f / 3.0f));
+    float vh = vw * 0.75f;
+    return {(window_w - vw) * 0.5f, (window_h - vh) * 0.5f, vw, vh};
 }
 
 float RenderScale(uint32_t guest_height) {

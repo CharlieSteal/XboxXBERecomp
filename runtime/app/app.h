@@ -18,6 +18,12 @@ inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh
 
 // what draws the frame
 enum class Renderer : uint32_t { D3D11, D3D12, Vulkan };
+// post-process on the frame before it is scaled to the window. Off leaves the picture as the game drew it.
+enum class AntiAlias : uint32_t { Off, Smaa, Fxaa };
+// the console's own 4:3 or 16:9. The game lays its picture and menus out for this.
+enum class Aspect : uint32_t { R4x3, R16x9 };
+// videos are 4:3. Stretch fills the game's picture, which is what 16:9 mode did. 4:3 keeps the video's shape.
+enum class FmvAspect : uint32_t { Stretch, R4x3 };
 inline const char* RendererName(Renderer r) {
     if (r == Renderer::D3D11) return "Direct3D 11";
     return r == Renderer::Vulkan ? "Vulkan" : "Direct3D 12";
@@ -30,6 +36,10 @@ struct Settings {
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
     bool vsync = true;
+    AntiAlias anti_alias = AntiAlias::Off;
+    Aspect aspect = Aspect::R16x9;  // what the game is told, and how the frame is fitted
+    bool stretch = false;           // fill the window; off keeps aspect with bars
+    FmvAspect fmv_aspect = FmvAspect::Stretch;
     uint32_t aniso = 0;              // 0 as the game asks
     Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
@@ -51,8 +61,15 @@ struct Mode {
 Mode Desktop();
 Mode Output();
 float RenderScale(uint32_t guest_height);
-// the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
+// the game's aspect: 16:9 unless the Display option says 4:3. The console video flags and the present both use this.
 bool Widescreen();
+// where the frame sits in a window. Stretch fills it. Otherwise the game's aspect is centered, with bars.
+struct FrameFit {
+    float x, y, w, h;
+};
+FrameFit FitFrame(float window_w, float window_h);
+// where a movie sits. Stretch uses the game picture's box. 4:3 centers a 4:3 picture in the window.
+FrameFit FitMovie(float window_w, float window_h);
 
 std::filesystem::path ExeDir();
 // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc

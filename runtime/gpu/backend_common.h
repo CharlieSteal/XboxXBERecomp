@@ -269,6 +269,8 @@ void FrameUv(const TargetBase& t, float uv[4]);
 // the latest movie picture, drawn over a present that is not the movie surface itself
 void PublishMovie(uint32_t data, const uint8_t* bgra, uint32_t width, uint32_t height);
 bool TakeMovie(uint32_t presenting, std::vector<uint8_t>& bgra, uint32_t& width, uint32_t& height);
+// true when this present is the movie surface, the frames shown during playback
+bool MovieSurface(uint32_t presenting);
 RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1);
 RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h);
 
@@ -331,5 +333,8 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
 // the output showing monitor mon, false when no adapter has it; Windows' SDR brightness there in nits
 bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc);
 float SdrWhiteNits(HMONITOR mon);
+
+// SMAA's reference shader with this port's passes after it. One copy, stable for the shader cache.
+const char* SmaaSource();
 
 }  // namespace gpu

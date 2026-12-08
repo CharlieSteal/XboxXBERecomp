@@ -1,4 +1,5 @@
 #include "gpu/backend_common.h"
+#include "gpu/smaa_shader.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <cwchar>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "app/app.h"
@@ -303,6 +305,18 @@ bool TakeMovie(uint32_t presenting, std::vector<uint8_t>& bgra, uint32_t& width,
     width = g_movie.width;
     height = g_movie.height;
     return width && height && bgra.size() >= size_t(width) * height * 4;
+}
+
+bool MovieSurface(uint32_t presenting) {
+    std::lock_guard lock(g_movie.mu);
+    bool on = g_movie.data && presenting == g_movie.data;
+    if (!on) return false;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOGR("movie: playback surface, fmv %s", app::Get().fmv_aspect == app::FmvAspect::R4x3 ? "4:3" : "stretch");
+    }
+    return true;
 }
 
 uint64_t MemSig(uint32_t data, uint32_t total) {
@@ -947,6 +961,11 @@ float SdrWhiteNits(HMONITOR mon) {
         return float(white.SDRWhiteLevel) * kSdrWhiteUnit;
     }
     return kDefaultPaperNits;
+}
+
+const char* SmaaSource() {
+    static const std::string source = std::string(kSmaaConfig) + kSmaaHlsl + kSmaaPasses;
+    return source.c_str();
 }
 
 }  // namespace gpu

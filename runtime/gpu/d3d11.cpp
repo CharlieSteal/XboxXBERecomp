@@ -32,6 +32,7 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend_common.h"
+#include "gpu/smaa_textures.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -344,6 +345,12 @@ private:
     void UploadGammaRamp();
     void DrawFrame(Target* t);
     void BlitFrame(Target& t);
+    // SMAA or FXAA of the frame, or src when the setting is off or a pass cannot be made
+    ID3D11ShaderResourceView* Antialias(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool EnsureAaLookups();
+    bool EnsureAaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool AaPass(uint64_t key, const char* hlsl, const char* vs, const char* ps, ID3D11RenderTargetView* rtv,
+                ID3D11ShaderResourceView* const views[3], uint32_t w, uint32_t h);
     void RenderUi();
     void PollLate();
     void ReleaseOldTextures();
@@ -377,6 +384,18 @@ private:
     bool ready_ = false;  // ImGui's renderer is set up
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
+    // 0 edges, 1 weights, 2 SMAA result, 3 FXAA result
+    struct AaTex {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        ComPtr<ID3D11ShaderResourceView> srv;
+    };
+    AaTex aa_[4];
+    ComPtr<ID3D11ShaderResourceView> aa_area_;
+    ComPtr<ID3D11ShaderResourceView> aa_search_;
+    uint32_t aa_w_ = 0;
+    uint32_t aa_h_ = 0;
+    DXGI_FORMAT aa_fmt_ = DXGI_FORMAT_UNKNOWN;
 
     // vertices and indices in one ring, constants per draw
     ComPtr<ID3D11Buffer> ring_;
@@ -1847,21 +1866,99 @@ void D3D11Backend::UploadGammaRamp() {
     ctx_->UpdateSubresource(lut_.Get(), 0, nullptr, bgra, kRampBytes, 0);
 }
 
+bool D3D11Backend::EnsureAaLookups() {
+    if (aa_search_) return true;
+    auto make = [&](DXGI_FORMAT fmt, UINT w, UINT h, UINT bpp, const uint8_t* data) {
+        D3D11_TEXTURE2D_DESC td = Texture2DDesc(fmt, w, h);
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        D3D11_SUBRESOURCE_DATA init{data, w * bpp, 0};
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        if (FAILED(dev_->CreateTexture2D(&td, &init, &tex))) return srv;
+        dev_->CreateShaderResourceView(tex.Get(), nullptr, &srv);
+        return srv;
+    };
+    aa_area_ = make(DXGI_FORMAT_R8G8_UNORM, 160, 560, 2, kSmaaArea);
+    aa_search_ = make(DXGI_FORMAT_R8_UNORM, 64, 16, 1, kSmaaSearch);
+    if (aa_area_ && aa_search_) return true;
+    aa_area_.Reset();
+    aa_search_.Reset();
+    return false;
+}
+
+bool D3D11Backend::EnsureAaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    if (aa_[2].srv && aa_w_ == w && aa_h_ == h && aa_fmt_ == fmt) return true;
+    const DXGI_FORMAT formats[4] = {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, fmt, fmt};
+    for (int i = 0; i < 4; i++) {
+        aa_[i] = {};
+        D3D11_TEXTURE2D_DESC td = Texture2DDesc(formats[i], w, h);
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &aa_[i].tex))) return false;
+        if (FAILED(dev_->CreateRenderTargetView(aa_[i].tex.Get(), nullptr, &aa_[i].rtv))) return false;
+        if (FAILED(dev_->CreateShaderResourceView(aa_[i].tex.Get(), nullptr, &aa_[i].srv))) return false;
+    }
+    aa_w_ = w;
+    aa_h_ = h;
+    aa_fmt_ = fmt;
+    LOGR("d3d11: anti-alias %ux%u", w, h);
+    return true;
+}
+
+bool D3D11Backend::AaPass(uint64_t key, const char* hlsl, const char* vs, const char* ps, ID3D11RenderTargetView* rtv,
+                          ID3D11ShaderResourceView* const views[3], uint32_t w, uint32_t h) {
+    const Pass* pass = EnsurePass(key, hlsl, vs, ps);
+    if (!pass) return false;
+    ID3D11ShaderResourceView* none[4] = {};
+    ctx_->PSSetShaderResources(0, 4, none);
+    SetBlitTarget(rtv, w, h);
+    ctx_->PSSetShaderResources(0, 3, views);
+    float m[4] = {1.0f / float(w), 1.0f / float(h), float(w), float(h)};
+    BindPass(*pass, m, sizeof(m));
+    ctx_->Draw(3, 0);
+    ctx_->PSSetShaderResources(0, 4, none);
+    return true;
+}
+
+ID3D11ShaderResourceView* D3D11Backend::Antialias(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w,
+                                                  uint32_t h) {
+    app::AntiAlias mode = app::Get().anti_alias;
+    if (mode == app::AntiAlias::Off || !src || !w || !h) return src;
+    if (!EnsureAaTargets(fmt, w, h)) return src;
+    if (mode == app::AntiAlias::Fxaa) {
+        ID3D11ShaderResourceView* views[3] = {src, src, src};
+        if (!AaPass(0xAA04, kFxaaHlsl, "vs", "fxaa", aa_[3].rtv.Get(), views, w, h)) return src;
+        return aa_[3].srv.Get();
+    }
+    if (!EnsureAaLookups()) return src;
+    const float black[4] = {};
+    ctx_->ClearRenderTargetView(aa_[0].rtv.Get(), black);
+    ctx_->ClearRenderTargetView(aa_[1].rtv.Get(), black);
+    ID3D11ShaderResourceView* edges[3] = {src, src, src};
+    if (!AaPass(0xAA01, SmaaSource(), "vs_edges", "smaa_edges", aa_[0].rtv.Get(), edges, w, h)) return src;
+    ID3D11ShaderResourceView* weights[3] = {aa_[0].srv.Get(), aa_area_.Get(), aa_search_.Get()};
+    if (!AaPass(0xAA02, SmaaSource(), "vs_weights", "smaa_weights", aa_[1].rtv.Get(), weights, w, h)) return src;
+    ID3D11ShaderResourceView* blend[3] = {src, aa_[1].srv.Get(), src};
+    if (!AaPass(0xAA03, SmaaSource(), "vs_blend", "smaa_blend", aa_[2].rtv.Get(), blend, w, h)) return src;
+    return aa_[2].srv.Get();
+}
+
 void D3D11Backend::BlitFrame(Target& t) {
-    // 16:9 when the console reports a widescreen display, else 4:3
-    bool wide = app::Widescreen();
-    float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
-    float w = float(bb_w_);
-    float h = float(bb_h_);
-    float vw = std::min(w, h * aspect);
-    float vh = vw / aspect;
     float uv[4];
     FrameUv(t, uv);
-    D3D11_VIEWPORT vp{(w - vw) / 2, (h - vh) / 2, vw, vh, 0, 1};
+    // After the passes: they leave the viewport at the render size, which is not the window.
+    ID3D11ShaderResourceView* shown = Antialias(t.srv.Get(), t.fmt, t.w, t.h);
+    // The scratch surface is the movie during playback. FitMovie on the later overlay only
+    // letterboxed the held last frame.
+    ID3D11RenderTargetView* bb = bb_rtv_.Get();
+    ctx_->OMSetRenderTargets(1, &bb, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    app::FrameFit fit = MovieSurface(t.data) ? app::FitMovie(float(bb_w_), float(bb_h_))
+                                              : app::FitFrame(float(bb_w_), float(bb_h_));
+    D3D11_VIEWPORT vp{fit.x, fit.y, fit.w, fit.h, 0, 1};
     D3D11_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetScissorRects(1, &scissor);
-    Blit(t.srv.Get(), uv, {.gamma = gamma_});
+    Blit(shown, uv, {.gamma = gamma_});
     std::vector<uint8_t> movie;
     uint32_t mw = 0, mh = 0;
     if (!TakeMovie(t.data, movie, mw, mh)) return;
@@ -1871,6 +1968,9 @@ void D3D11Backend::BlitFrame(Target& t) {
     crop.gw = mw;
     crop.gh = mh;
     FrameUv(crop, uv);
+    app::FrameFit clip = app::FitMovie(float(bb_w_), float(bb_h_));
+    D3D11_VIEWPORT mvp{clip.x, clip.y, clip.w, clip.h, 0, 1};
+    ctx_->RSSetViewports(1, &mvp);
     Blit(srv.Get(), uv, {.gamma = gamma_});
 }
 

@@ -26,6 +26,7 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend_common.h"
+#include "gpu/smaa_textures.h"
 #include "gpu/spirv.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
@@ -678,6 +679,10 @@ private:
     bool EnsureOutTargets();
     void DrawHdr10Frame(Target* t, Image& bb);
     void BlitFrame(Target& t);
+    VkImageView Antialias(Image& src);
+    bool EnsureAaLookup(Image& img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t bpp, const uint8_t* data);
+    bool EnsureAaImage(Image& img, VkFormat fmt, uint32_t w, uint32_t h);
+    bool AaPass(Image& dst, const char* hlsl, const char* vs, const char* ps, const VkImageView views[3]);
     Image* movie_layer_ = nullptr;
     void RenderUi();
     void PresentImage(uint32_t index);
@@ -753,6 +758,10 @@ private:
     std::vector<VkSemaphore> rendered_;  // per swap chain image, waited by its present
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
+    // 0 edges, 1 weights, 2 SMAA result, 3 FXAA result
+    Image aa_[4];
+    Image aa_area_;
+    Image aa_search_;
     bool vsync_ = true;
     bool swap_stale_ = false;  // out of date or suboptimal: made again at the next present
     bool minimized_ = false;
@@ -907,6 +916,9 @@ VulkanBackend::~VulkanBackend() {
         for (Image& d : dummy_) DestroyImage(d);
         DestroyImage(lut_);
         for (Image& i : out_) DestroyImage(i);
+        for (Image& i : aa_) DestroyImage(i);
+        DestroyImage(aa_area_);
+        DestroyImage(aa_search_);
         vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
         vkDestroyPipelineLayout(device_, layout_, nullptr);
         vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
@@ -3040,24 +3052,94 @@ void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb) {
     DrawFullScreen(p, c, sizeof(c), views);
 }
 
+bool VulkanBackend::EnsureAaLookup(Image& img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t bpp, const uint8_t* data) {
+    if (img.image) return true;
+    if (!CreateImage({fmt, w, h, kTextureUsage}, img)) return false;
+    Alloc a = Upload(uint64_t(w) * h * bpp, 16);
+    if (!a.cpu) return false;
+    std::memcpy(a.cpu, data, uint64_t(w) * h * bpp);
+    UploadTransition(img, kCopyDest);
+    VkBufferImageCopy c{a.offset, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    vkCmdCopyBufferToImage(CurrentFrame().upload, a.buffer, img.image, kCopyDest, 1, &c);
+    UploadTransition(img, kReadOnly);
+    return true;
+}
+
+bool VulkanBackend::EnsureAaImage(Image& img, VkFormat fmt, uint32_t w, uint32_t h) {
+    if (img.image && img.w == w && img.h == h && img.format == fmt) return true;
+    Retire(img);
+    return CreateImage({fmt, w, h, kColorUsage}, img);
+}
+
+bool VulkanBackend::AaPass(Image& dst, const char* hlsl, const char* vs, const char* ps, const VkImageView views[3]) {
+    VkPipeline p = EnsurePassPipeline({hlsl, vs, ps, dst.format});
+    if (!p) return false;
+    ClearImage(dst);
+    SetBlitTarget(dst);
+    const VkImageView bound[kStages] = {views[0], views[1], views[2], VK_NULL_HANDLE};
+    float m[4] = {1.0f / float(dst.w), 1.0f / float(dst.h), float(dst.w), float(dst.h)};
+    DrawFullScreen(p, m, sizeof(m), bound);
+    Transition(dst, kReadOnly);
+    return true;
+}
+
+VkImageView VulkanBackend::Antialias(Image& src) {
+    app::AntiAlias mode = app::Get().anti_alias;
+    if (mode == app::AntiAlias::Off || !src.image || !src.w || !src.h) return src.view;
+    Image* back = open_color_;
+    auto restore = [&](VkImageView view) {
+        if (back) BeginRendering(back, nullptr);
+        return view;
+    };
+    const VkFormat formats[4] = {VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, src.format, src.format};
+    static bool logged = false;
+    for (int i = 0; i < 4; i++) {
+        if (EnsureAaImage(aa_[i], formats[i], src.w, src.h)) continue;
+        if (!logged) {
+            logged = true;
+            LOGR("vulkan: anti-alias targets could not be made");
+        }
+        return restore(src.view);
+    }
+    if (!logged) {
+        logged = true;
+        LOGR("vulkan: anti-alias %ux%u", src.w, src.h);
+    }
+    if (mode == app::AntiAlias::Fxaa) {
+        const VkImageView views[3] = {src.view, src.view, src.view};
+        if (!AaPass(aa_[3], kFxaaHlsl, "vs", "fxaa", views)) return restore(src.view);
+        return restore(aa_[3].view);
+    }
+    if (!EnsureAaLookup(aa_area_, VK_FORMAT_R8G8_UNORM, 160, 560, 2, kSmaaArea) ||
+        !EnsureAaLookup(aa_search_, VK_FORMAT_R8_UNORM, 64, 16, 1, kSmaaSearch))
+        return restore(src.view);
+    const VkImageView edges[3] = {src.view, src.view, src.view};
+    if (!AaPass(aa_[0], SmaaSource(), "vs_edges", "smaa_edges", edges)) return restore(src.view);
+    const VkImageView weights[3] = {aa_[0].view, aa_area_.view, aa_search_.view};
+    if (!AaPass(aa_[1], SmaaSource(), "vs_weights", "smaa_weights", weights)) return restore(src.view);
+    const VkImageView blend[3] = {src.view, aa_[1].view, src.view};
+    if (!AaPass(aa_[2], SmaaSource(), "vs_blend", "smaa_blend", blend)) return restore(src.view);
+    return restore(aa_[2].view);
+}
+
 void VulkanBackend::BlitFrame(Target& t) {
-    // 16:9 when the console reports a widescreen display, else 4:3
-    bool wide = app::Widescreen();
-    float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
-    float w = float(bb_w_);
-    float h = float(bb_h_);
-    float vw = std::min(w, h * aspect);
-    float vh = vw / aspect;
     float uv[4];
     FrameUv(t, uv);
-    SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+    // After the passes: they leave the viewport at the render size, which is not the window.
+    VkImageView shown = Antialias(t.img);
+    // The scratch surface is the movie during playback. The overlay below is only the held last frame.
+    app::FrameFit fit = MovieSurface(t.data) ? app::FitMovie(float(bb_w_), float(bb_h_))
+                                              : app::FitFrame(float(bb_w_), float(bb_h_));
+    SetViewport(fit.x, fit.y, fit.w, fit.h);
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
-    Blit(t.img.view, uv, {.gamma = gamma_});
+    Blit(shown, uv, {.gamma = gamma_});
     if (!movie_layer_) return;
     TargetBase crop;
     crop.gw = movie_layer_->w;
     crop.gh = movie_layer_->h;
     FrameUv(crop, uv);
+    app::FrameFit movie = app::FitMovie(float(bb_w_), float(bb_h_));
+    SetViewport(movie.x, movie.y, movie.w, movie.h);
     Blit(movie_layer_->view, uv, {.gamma = gamma_});
 }
 

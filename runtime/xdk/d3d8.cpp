@@ -395,6 +395,12 @@ void NoteGameFrame() { g_game_ms.store(SteadyMs(), std::memory_order_relaxed); }
 }  // namespace
 
 gpu::State& State() { return g_state; }
+
+void Occlusion(const float (&p)[gpu::kOcclusionFloats]) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_backend)
+        g_backend->Clear(g_state, 3, reinterpret_cast<const uint8_t*>(p), gpu::kClearOcclusion, 0, 0, 0);
+}
 std::recursive_mutex& Lock() { return g_lock; }
 
 void ShowMovie(uint32_t surface, uint32_t src_rect, uint32_t dst_rect) {
@@ -1456,7 +1462,7 @@ void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride
     uint32_t used = indices ? *std::max_element(indices, indices + count) + 1u : count;
     auto stream = g_state.streams[0];
     g_state.streams[0] = {UpVertices(vertices, used * stride), stride};
-    g_backend->Draw(g_state, prim, 0, count, reinterpret_cast<const uint8_t*>(indices));
+    if (g_backend) g_backend->Draw(g_state, prim, 0, count, reinterpret_cast<const uint8_t*>(indices));
     g_state.streams[0] = stream;
 }
 

@@ -439,6 +439,7 @@ struct PassKey {
     const char* ps;
     VkFormat format;
     bool over = false;  // premultiplied colour over the target, which keeps its alpha
+    bool multiply = false;  // dest colour times the shader colour
     VkColorComponentFlags mask = kAllChannels;
 };
 
@@ -680,6 +681,8 @@ private:
     void DrawHdr10Frame(Target* t, Image& bb);
     void BlitFrame(Target& t);
     VkImageView Antialias(Image& src);
+    bool EnsureAoImages(uint32_t w, uint32_t h);
+    void DrawOcclusion(const State& s, const float* p);
     bool EnsureAaLookup(Image& img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t bpp, const uint8_t* data);
     bool EnsureAaImage(Image& img, VkFormat fmt, uint32_t w, uint32_t h);
     bool AaPass(Image& dst, const char* hlsl, const char* vs, const char* ps, const VkImageView views[3]);
@@ -760,6 +763,7 @@ private:
     uint32_t bb_h_ = 0;
     // 0 edges, 1 weights, 2 SMAA result, 3 FXAA result
     Image aa_[4];
+    Image ao_[2];
     Image aa_area_;
     Image aa_search_;
     bool vsync_ = true;
@@ -1662,7 +1666,7 @@ uint64_t PassHash(const PassKey& k) {
     uint64_t h = Hash(&k.hlsl, sizeof(k.hlsl));
     h = Hash(k.vs, std::strlen(k.vs), h);
     h = Hash(k.ps, std::strlen(k.ps), h);
-    const uint32_t tail[3] = {uint32_t(k.format), uint32_t(k.over), uint32_t(k.mask)};
+    const uint32_t tail[4] = {uint32_t(k.format), uint32_t(k.over), uint32_t(k.multiply), uint32_t(k.mask)};
     return Hash(tail, sizeof(tail), h);
 }
 
@@ -1686,7 +1690,13 @@ VkPipeline VulkanBackend::EnsurePassPipeline(const PassKey& k) {
     rs.lineWidth = 1;
     VkPipelineColorBlendAttachmentState blend{};
     blend.colorWriteMask = k.mask;
-    if (k.over) {
+    if (k.multiply) {
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    } else if (k.over) {
         blend.blendEnable = VK_TRUE;
         blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -2669,7 +2679,7 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, const ClearArgs& c, s
 
 // a quad per rect, scissored to it, writing only the channels in mask
 void VulkanBackend::ClearChannels(Target& t, const float col[4], uint8_t mask, const std::vector<VkClearRect>& cr) {
-    VkPipeline p = EnsurePassPipeline({kClearHlsl, "vs", "psmain", t.img.format, false, mask});
+    VkPipeline p = EnsurePassPipeline({kClearHlsl, "vs", "psmain", t.img.format, false, false, mask});
     if (!p) return;
     BeginRendering(&t.img, nullptr);
     SetViewport(0, 0, float(t.w), float(t.h));
@@ -2680,8 +2690,102 @@ void VulkanBackend::ClearChannels(Target& t, const float col[4], uint8_t mask, c
     }
 }
 
+bool VulkanBackend::EnsureAoImages(uint32_t w, uint32_t h) {
+    for (Image& img : ao_)
+        if (!EnsureAaImage(img, VK_FORMAT_R16G16_SFLOAT, w, h)) return false;
+    return true;
+}
+
+void VulkanBackend::DrawOcclusion(const State& s, const float* p) {
+    if (!(p[11] > 0)) return;
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || ds->img.w != rt->img.w || ds->img.h != rt->img.h)
+        return;
+    float sx = float(rt->img.w) / float(std::max(rt->gw, 1u));
+    float sy = float(rt->img.h) / float(std::max(rt->gh, 1u));
+    RECT rect{LONG(std::floor(s.viewport.x * sx)), LONG(std::floor(s.viewport.y * sy)),
+              LONG(std::ceil((s.viewport.x + s.viewport.w) * sx)),
+              LONG(std::ceil((s.viewport.y + s.viewport.h) * sy))};
+    if (s.viewport.w < 1 || s.viewport.h < 1) rect = {0, 0, LONG(rt->img.w), LONG(rt->img.h)};
+    rect.left = std::clamp(rect.left, 0L, LONG(rt->img.w));
+    rect.top = std::clamp(rect.top, 0L, LONG(rt->img.h));
+    rect.right = std::clamp(rect.right, rect.left, LONG(rt->img.w));
+    rect.bottom = std::clamp(rect.bottom, rect.top, LONG(rt->img.h));
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    uint32_t div = p[9] != 0 ? 2u : 4u;
+    uint32_t aw = std::max(1u, rt->img.w / div);
+    uint32_t ah = std::max(1u, rt->img.h / div);
+    if (!EnsureAoImages(aw, ah)) return;
+    float mapx = float(rt->img.w) / float(aw);
+    float mapy = float(rt->img.h) / float(ah);
+    RECT ao{LONG(std::floor(float(rect.left) / mapx)), LONG(std::floor(float(rect.top) / mapy)),
+            LONG(std::ceil(float(rect.right) / mapx)), LONG(std::ceil(float(rect.bottom) / mapy))};
+    ao.left = std::clamp(ao.left, 0L, LONG(aw));
+    ao.top = std::clamp(ao.top, 0L, LONG(ah));
+    ao.right = std::clamp(ao.right, ao.left, LONG(aw));
+    ao.bottom = std::clamp(ao.bottom, ao.top, LONG(ah));
+    if (ao.right <= ao.left || ao.bottom <= ao.top) return;
+    float zr = s.viewport.max_z - s.viewport.min_z;
+    if (!(zr > 0)) zr = 1;
+    float ao_w = float(ao.right - ao.left);
+    float ao_h = float(ao.bottom - ao.top);
+    float c[20] = {p[0], p[1], p[2], p[3], p[4] * zr, s.viewport.min_z + p[5] * zr, 0, 0,
+                   float(ao.left), float(ao.top), ao_w, ao_h, kAoRadius, kAoMaxSpan * ao_h, 0, 0, mapx, mapy, 0, p[11]};
+    auto draw = [&](Image& dst, const char* entry, const RECT& sc, VkImageView depth, VkImageView src, float step_x,
+                    float step_y, bool multiply) {
+        PassKey key{kAoHlsl, "vs", entry, dst.format};
+        key.multiply = multiply;
+        VkPipeline pipe = EnsurePassPipeline(key);
+        if (!pipe) return false;
+        EndRendering();
+        Transition(dst, kAttachment);
+        BeginRendering(&dst, nullptr);
+        SetViewport(0, 0, float(dst.w), float(dst.h));
+        SetScissor(sc);
+        c[14] = step_x;
+        c[15] = step_y;
+        const VkImageView views[kStages] = {depth, src, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        DrawFullScreen(pipe, c, sizeof(c), views);
+        Transition(dst, kReadOnly);
+        return true;
+    };
+    EndRendering();
+    Transition(ds->img, kReadOnly);
+    auto finish = [&] {
+        bound_rt_ = rt;
+        bound_ds_ = ds;
+        BeginRendering(&rt->img, &ds->img);
+        SetViewportScissor(s, rt->gw);
+    };
+    const char* entry = p[9] != 0 ? "gtao" : "occlusion";
+    bool ok = draw(ao_[0], entry, ao, ds->img.view, VK_NULL_HANDLE, 0, 0, false);
+    if (ok) ok = draw(ao_[1], "occlusion_blur", ao, VK_NULL_HANDLE, ao_[0].view, 1, 0, false);
+    if (ok) ok = draw(ao_[0], "occlusion_blur", ao, VK_NULL_HANDLE, ao_[1].view, 0, 1, false);
+    if (ok) {
+        PassKey apply{kAoHlsl, "vs", "occlusion_apply", rt->img.format};
+        apply.multiply = true;
+        VkPipeline pipe = EnsurePassPipeline(apply);
+        if (pipe) {
+            BeginRendering(&rt->img, nullptr);
+            SetViewport(0, 0, float(rt->img.w), float(rt->img.h));
+            SetScissor(rect);
+            c[14] = 0;
+            c[15] = 0;
+            const VkImageView views[kStages] = {ds->img.view, ao_[0].view, VK_NULL_HANDLE, VK_NULL_HANDLE};
+            DrawFullScreen(pipe, c, sizeof(c), views);
+            rt->drawn = true;
+        }
+    }
+    finish();
+}
+
 void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
                           float z, uint32_t stencil) {
+    if (flags == kClearOcclusion && count >= 3 && rects) {
+        DrawOcclusion(s, reinterpret_cast<const float*>(rects));
+        return;
+    }
     PerfScope perf_clear{g_perf.clear};
     if (cap_.file) {
         CapStep(s.rt);

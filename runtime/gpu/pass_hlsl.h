@@ -180,4 +180,136 @@ float4 fxaa(O i) : SV_Target {
 }
 )";
 
+// Screen-space occlusion from reversed depth. Normals are rebuilt from the depth. fog.w is the strength.
+// proj: 1/scale xy, centre xy. zp: view z = x / (1 - d - y) for a z buffer.
+inline constexpr const char* kAoHlsl = R"(
+cbuffer A : register(b1) { float4 proj; float4 zp; float4 vp; float4 opt; float4 fog; };
+Texture2D<float> depth : register(t0);
+Texture2D<float2> ao : register(t1);
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    return float4(float2((id << 1) & 2, id & 2) * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float Raw(int2 p) { return depth.Load(int3(p, 0)); }
+// fog.xy is full-res pixels per occlusion pixel. The gather runs in the small target, so its pixels scale up.
+float3 ViewD(float2 dpx) {
+    int2 lo = int2(vp.xy * fog.xy);
+    int2 hi = int2((vp.xy + vp.zw) * fog.xy) - 1;
+    int2 p = clamp(int2(dpx), lo, hi);
+    float z = zp.z != 0 ? zp.w / (Raw(p) + zp.z) : zp.x / (1 - Raw(p) - zp.y);
+    float2 ndc = (dpx + 0.5 - vp.xy * fog.xy) / (vp.zw * fog.xy) * float2(2, -2) + float2(-1, 1);
+    return float3((ndc - proj.zw) * proj.xy * z, z);
+}
+float3 View(float2 px) { return ViewD(px * fog.xy); }
+static const float kDither[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+// Reversed depth stores the far clear as 0. The sky is left there, or drawn on that plane.
+static const float kFarDepth = 0.001;
+float3 Normal(float2 px, float3 c) {
+    float2 dpx = px * fog.xy;
+    float3 l = ViewD(dpx - float2(1, 0)), r = ViewD(dpx + float2(1, 0));
+    float3 u = ViewD(dpx - float2(0, 1)), d = ViewD(dpx + float2(0, 1));
+    float3 dx = abs(r.z - c.z) < abs(c.z - l.z) ? r - c : c - l;
+    float3 dy = abs(d.z - c.z) < abs(c.z - u.z) ? d - c : c - u;
+    return normalize(cross(dx, dy));
+}
+float2 occlusion(float4 pos : SV_Position) : SV_Target {
+    float3 c = View(pos.xy);
+    if (Raw(int2(pos.xy * fog.xy)) < kFarDepth) return float2(1, c.z);
+    float2 rad = opt.x * 0.5 * vp.zw / (proj.xy * c.z);
+    float span = max(rad.x, rad.y);
+    if (span < 1) return float2(1, c.z);
+    float3 n = Normal(pos.xy, c);
+    float k = min(1, opt.y / span), R = opt.x * k;
+    int2 cell = int2(pos.xy) & 3;
+    float turn = kDither[cell.y * 4 + cell.x] * (6.2831853 / 8), a = 0;
+    for (int i = 0; i < 8; i++) {
+        float f = (i + 0.5) / 8, t = i * 2.3999632 + turn;
+        float3 v = (View(pos.xy + float2(cos(t), sin(t)) * rad * (k * f)) - c) / R;
+        float vv = dot(v, v), w = max(1 - vv, 0);
+        a += w * w * w * max((dot(v, n) - 0.05) / (vv + 0.01), 0);
+    }
+    return float2(max(1 - a * 0.25, 0), c.z);
+}
+static const float kHalfPi = 1.5707963;
+float2 gtao(float4 pos : SV_Position) : SV_Target {
+    float3 c = View(pos.xy);
+    if (Raw(int2(pos.xy * fog.xy)) < kFarDepth) return float2(1, c.z);
+    float2 rad = opt.x * 0.5 * vp.zw / (proj.xy * c.z);
+    float span = max(rad.x, rad.y);
+    if (span < 1) return float2(1, c.z);
+    float3 n = Normal(pos.xy, c);
+    float3 v = normalize(-c);
+    float k = min(1, opt.y / span), R = opt.x * k;
+    int2 cell = int2(pos.xy) & 3;
+    float slice_noise = kDither[cell.y * 4 + cell.x] / 16;
+    float step_noise = kDither[cell.x * 4 + cell.y] / 16;
+    float vis = 0;
+    for (int s = 0; s < 3; s++) {
+        float phi = (s + slice_noise) * (kHalfPi * 2 / 3);
+        float3 dir = float3(cos(phi), sin(phi), 0);
+        float2 omega = float2(dir.x, -dir.y) * rad * k;
+        float3 ortho = dir - dot(dir, v) * v;
+        float3 axis = normalize(cross(ortho, v));
+        float3 pn = n - axis * dot(n, axis);
+        float pn_len = max(length(pn), 1e-4);
+        float cos_n = saturate(dot(pn, v) / pn_len);
+        float an = sign(dot(ortho, pn)) * acos(cos_n);
+        float2 low = float2(cos(an + kHalfPi), cos(an - kHalfPi));
+        float2 hc = low;
+        for (int j = 0; j < 3; j++) {
+            float f = (j + step_noise) / 3;
+            float2 off = omega * (f * f + 1.3 / max(length(omega), 1e-4));
+            float3 d0 = View(pos.xy + off) - c;
+            float3 d1 = View(pos.xy - off) - c;
+            float2 len = max(float2(length(d0), length(d1)), 1e-4);
+            float2 w = saturate((R - len) / (R * 0.615));
+            float2 sc = float2(dot(d0, v), dot(d1, v)) / len;
+            hc = max(hc, lerp(low, sc, w));
+        }
+        float h0 = an + clamp(-acos(hc.y) - an, -kHalfPi, kHalfPi);
+        float h1 = an + clamp(acos(hc.x) - an, -kHalfPi, kHalfPi);
+        float sin_n = sin(an);
+        vis += pn_len * ((cos_n + 2 * h0 * sin_n - cos(2 * h0 - an)) / 4 +
+                         (cos_n + 2 * h1 * sin_n - cos(2 * h1 - an)) / 4);
+    }
+    return float2(pow(saturate(vis / 3), 2.2), c.z);
+}
+float Smooth(float2 pos, out float z) {
+    int2 p = int2(pos), lo = int2(vp.xy), hi = int2(vp.xy + vp.zw) - 1;
+    z = ao.Load(int3(p, 0)).y;
+    float sum = 0, n = 0;
+    for (int i = -2; i <= 2; i++) {
+        float2 s = ao.Load(int3(clamp(p + i * int2(opt.zw), lo, hi), 0));
+        float w = (abs(i) == 2 ? 0.5 : 1) * saturate(2 - abs(s.y - z) / (z * 0.02));
+        sum += s.x * w;
+        n += w;
+    }
+    return sum / max(n, 1e-4);
+}
+float2 occlusion_blur(float4 pos : SV_Position) : SV_Target {
+    float z, a = Smooth(pos.xy, z);
+    return float2(a, z);
+}
+float4 occlusion_apply(float4 pos : SV_Position) : SV_Target {
+    if (Raw(int2(pos.xy)) < kFarDepth) return float4(1, 1, 1, 1);
+    float3 c = ViewD(pos.xy);
+    float2 ap = pos.xy / fog.xy - 0.5;
+    int2 base = int2(floor(ap));
+    float2 f = frac(ap);
+    float acc = 0, wsum = 0;
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++) {
+            float2 s = ao.Load(int3(base + int2(x, y), 0));
+            float wx = x == 0 ? 1 - f.x : f.x;
+            float wy = y == 0 ? 1 - f.y : f.y;
+            float wd = saturate(1 - abs(s.y - c.z) / max(c.z * 0.05, 1e-3));
+            float w = wx * wy * max(wd, 0.001);
+            acc += s.x * w;
+            wsum += w;
+        }
+    }
+    float occl = lerp(1, acc / wsum, fog.w);
+    return float4(saturate(occl).xxx, 1);
+}
+)";
+
 }  // namespace gpu

@@ -347,6 +347,8 @@ private:
     void BlitFrame(Target& t);
     // SMAA or FXAA of the frame, or src when the setting is off or a pass cannot be made
     ID3D11ShaderResourceView* Antialias(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool EnsureAoTargets(uint32_t w, uint32_t h);
+    void DrawOcclusion(const State& s, const float* p);
     bool EnsureAaLookups();
     bool EnsureAaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     bool AaPass(uint64_t key, const char* hlsl, const char* vs, const char* ps, ID3D11RenderTargetView* rtv,
@@ -396,6 +398,10 @@ private:
     uint32_t aa_w_ = 0;
     uint32_t aa_h_ = 0;
     DXGI_FORMAT aa_fmt_ = DXGI_FORMAT_UNKNOWN;
+    AaTex ao_[2];
+    uint32_t ao_w_ = 0;
+    uint32_t ao_h_ = 0;
+    ComPtr<ID3D11BlendState> ao_multiply_;
 
     // vertices and indices in one ring, constants per draw
     ComPtr<ID3D11Buffer> ring_;
@@ -1702,8 +1708,123 @@ void D3D11Backend::ClearRects(Target& t, const ClearArgs& c, const float col[4],
     }
 }
 
+bool D3D11Backend::EnsureAoTargets(uint32_t w, uint32_t h) {
+    if (ao_[0].srv && ao_w_ == w && ao_h_ == h) return true;
+    for (AaTex& t : ao_) {
+        t = {};
+        D3D11_TEXTURE2D_DESC td = Texture2DDesc(DXGI_FORMAT_R16G16_FLOAT, w, h);
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.tex))) return false;
+        if (FAILED(dev_->CreateRenderTargetView(t.tex.Get(), nullptr, &t.rtv))) return false;
+        if (FAILED(dev_->CreateShaderResourceView(t.tex.Get(), nullptr, &t.srv))) return false;
+    }
+    if (!ao_multiply_) {
+        D3D11_BLEND_DESC bd{};
+        auto& rt = bd.RenderTarget[0];
+        rt.BlendEnable = TRUE;
+        rt.SrcBlend = D3D11_BLEND_DEST_COLOR;
+        rt.DestBlend = D3D11_BLEND_ZERO;
+        rt.BlendOp = D3D11_BLEND_OP_ADD;
+        rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+        rt.DestBlendAlpha = D3D11_BLEND_ONE;
+        rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        dev_->CreateBlendState(&bd, &ao_multiply_);
+    }
+    ao_w_ = w;
+    ao_h_ = h;
+    return ao_multiply_ != nullptr;
+}
+
+void D3D11Backend::DrawOcclusion(const State& s, const float* p) {
+    if (!(p[11] > 0)) return;
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || ds->w != rt->w || ds->h != rt->h) return;
+    float sx = float(rt->w) / float(std::max(rt->gw, 1u));
+    float sy = float(rt->h) / float(std::max(rt->gh, 1u));
+    D3D11_RECT rect{LONG(std::floor(s.viewport.x * sx)), LONG(std::floor(s.viewport.y * sy)),
+                    LONG(std::ceil((s.viewport.x + s.viewport.w) * sx)),
+                    LONG(std::ceil((s.viewport.y + s.viewport.h) * sy))};
+    if (s.viewport.w < 1 || s.viewport.h < 1) rect = {0, 0, LONG(rt->w), LONG(rt->h)};
+    rect.left = std::clamp(rect.left, 0L, LONG(rt->w));
+    rect.top = std::clamp(rect.top, 0L, LONG(rt->h));
+    rect.right = std::clamp(rect.right, rect.left, LONG(rt->w));
+    rect.bottom = std::clamp(rect.bottom, rect.top, LONG(rt->h));
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    uint32_t div = p[9] != 0 ? 2u : 4u;
+    uint32_t aw = std::max(1u, rt->w / div);
+    uint32_t ah = std::max(1u, rt->h / div);
+    if (!EnsureAoTargets(aw, ah)) return;
+    float mapx = float(rt->w) / float(aw);
+    float mapy = float(rt->h) / float(ah);
+    D3D11_RECT ao{LONG(std::floor(float(rect.left) / mapx)), LONG(std::floor(float(rect.top) / mapy)),
+                  LONG(std::ceil(float(rect.right) / mapx)), LONG(std::ceil(float(rect.bottom) / mapy))};
+    ao.left = std::clamp(ao.left, 0L, LONG(aw));
+    ao.top = std::clamp(ao.top, 0L, LONG(ah));
+    ao.right = std::clamp(ao.right, ao.left, LONG(aw));
+    ao.bottom = std::clamp(ao.bottom, ao.top, LONG(ah));
+    if (ao.right <= ao.left || ao.bottom <= ao.top) return;
+    float zr = s.viewport.max_z - s.viewport.min_z;
+    if (!(zr > 0)) zr = 1;
+    float ao_w = float(ao.right - ao.left);
+    float ao_h = float(ao.bottom - ao.top);
+    float c[20] = {p[0], p[1], p[2], p[3], p[4] * zr, s.viewport.min_z + p[5] * zr, 0, 0,
+                   float(ao.left), float(ao.top), ao_w, ao_h, kAoRadius, kAoMaxSpan * ao_h, 0, 0,
+                   mapx, mapy, 0, p[11]};
+    ID3D11ShaderResourceView* none[4] = {};
+    ctx_->PSSetShaderResources(0, 4, none);
+    ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    auto finish = [&] {
+        ctx_->PSSetShaderResources(0, 4, none);
+        ID3D11RenderTargetView* color = rt->rtv.Get();
+        ctx_->OMSetRenderTargets(1, &color, ds->dsv.Get());
+        bound_rt_ = rt;
+        bound_ds_ = ds;
+        ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        SetViewportScissor(s, rt->gw);
+    };
+    auto draw = [&](const char* entry, ID3D11RenderTargetView* dst, float vw, float vh, const D3D11_RECT& sc,
+                    ID3D11ShaderResourceView* depth, ID3D11ShaderResourceView* src, float step_x, float step_y,
+                    bool multiply) {
+        const Pass* pass = EnsurePass(Hash(entry, std::strlen(entry), 0xA011), kAoHlsl, "vs", entry);
+        if (!pass) return false;
+        ctx_->PSSetShaderResources(0, 4, none);
+        ctx_->OMSetRenderTargets(1, &dst, nullptr);
+        D3D11_VIEWPORT vp{0, 0, vw, vh, 0, 1};
+        ctx_->RSSetViewports(1, &vp);
+        ctx_->RSSetScissorRects(1, &sc);
+        ID3D11ShaderResourceView* views[3] = {depth, src, src};
+        ctx_->PSSetShaderResources(0, 3, views);
+        c[14] = step_x;
+        c[15] = step_y;
+        BindPass(*pass, c, sizeof(c));
+        if (multiply && ao_multiply_) ctx_->OMSetBlendState(ao_multiply_.Get(), nullptr, 0xFFFFFFFF);
+        ctx_->Draw(3, 0);
+        ctx_->PSSetShaderResources(0, 4, none);
+        return true;
+    };
+    const char* entry = p[9] != 0 ? "gtao" : "occlusion";
+    bool ok = draw(entry, ao_[0].rtv.Get(), float(aw), float(ah), ao, ds->srv.Get(), nullptr, 0, 0, false);
+    if (ok)
+        ok = draw("occlusion_blur", ao_[1].rtv.Get(), float(aw), float(ah), ao, nullptr, ao_[0].srv.Get(), 1, 0, false);
+    if (ok)
+        ok = draw("occlusion_blur", ao_[0].rtv.Get(), float(aw), float(ah), ao, nullptr, ao_[1].srv.Get(), 0, 1, false);
+    if (ok) {
+        draw("occlusion_apply", rt->rtv.Get(), float(rt->w), float(rt->h), rect, ds->srv.Get(), ao_[0].srv.Get(), 0, 0,
+             true);
+        rt->drawn = true;
+    }
+    finish();
+}
+
 void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                          uint32_t stencil) {
+    if (flags == kClearOcclusion && count >= 3 && rects) {
+        DrawOcclusion(s, reinterpret_cast<const float*>(rects));
+        return;
+    }
     PerfScope perf_clear{g_perf.clear};
     if (cap_.file) {
         CapStep(s.rt);

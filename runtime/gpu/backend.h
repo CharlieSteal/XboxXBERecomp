@@ -13,7 +13,12 @@ enum : uint32_t {
     kClearTarget = 0xF0,  // ARGB channels
     kClearZ = 0x01,
     kClearStencil = 0x02,
+    // Not a D3D clear. The rect bytes are 12 floats: projection, depth, fog, then GTAO and strength.
+    kClearOcclusion = 0x80000000,
 };
+constexpr uint32_t kOcclusionFloats = 12;
+constexpr float kAoRadius = 0.8f;    // world units
+constexpr float kAoMaxSpan = 0.15f;  // most of the viewport height the radius may cover
 
 class Backend {
 public:

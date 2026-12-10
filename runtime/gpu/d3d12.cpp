@@ -280,6 +280,8 @@ private:
     ID3D12PipelineState* EnsurePassPipeline(const char* hlsl, const char* entry, DXGI_FORMAT rtv, float blend,
                                             const char* vs = "vs");
     ID3D12Resource* Antialias(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool EnsureAoTargets(uint32_t w, uint32_t h);
+    void DrawOcclusion(const State& s, const float* p);
     bool EnsureAaLookups();
     bool EnsureAaLookup(ComPtr<ID3D12Resource>& dst, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, uint32_t w,
                         uint32_t h, uint32_t bpp, const uint8_t* data);
@@ -515,6 +517,11 @@ private:
     uint32_t aa_w_ = 0;
     uint32_t aa_h_ = 0;
     DXGI_FORMAT aa_fmt_ = DXGI_FORMAT_UNKNOWN;
+    AaTex ao_[2];
+    ComPtr<ID3D12DescriptorHeap> ao_rtv_;
+    UINT ao_rtv_inc_ = 0;
+    uint32_t ao_w_ = 0;
+    uint32_t ao_h_ = 0;
     float scale_ = 1.0f;
     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
     struct Late {
@@ -1220,7 +1227,8 @@ ID3D12PipelineState* D3D12Backend::EnsureBlitPipeline(DXGI_FORMAT rtv, bool over
 // Pass's pipeline for the shader, kept in blit_psos_; null when it can't be made
 ID3D12PipelineState* D3D12Backend::EnsurePassPipeline(const char* hlsl, const char* entry, DXGI_FORMAT rtv,
                                                       float blend, const char* vs_entry) {
-    uint64_t seed = uint64_t(rtv) << 1 | (blend >= 0 ? 1 : 0);
+    uint32_t blend_kind = blend == -2.0f ? 2u : blend >= 0 ? 1u : 0u;
+    uint64_t seed = uint64_t(rtv) << 2 | blend_kind;
     uint64_t source_seed = Hash(hlsl, std::strlen(hlsl), seed);
     source_seed = Hash(vs_entry, std::strlen(vs_entry), source_seed);
     auto& pso = blit_psos_[Hash(entry, std::strlen(entry), source_seed)];
@@ -1230,11 +1238,18 @@ ID3D12PipelineState* D3D12Backend::EnsurePassPipeline(const char* hlsl, const ch
     ID3DBlob* ps = Compile(hlsl, entry, "ps_5_0", h);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, rtv);
-    if (blend >= 0) {
+    if (blend == -2.0f || blend >= 0) {
         auto& b = d.BlendState.RenderTarget[0];
         b.BlendEnable = TRUE;
-        b.SrcBlend = b.SrcBlendAlpha = D3D12_BLEND_BLEND_FACTOR;
-        b.DestBlend = b.DestBlendAlpha = D3D12_BLEND_INV_BLEND_FACTOR;
+        if (blend == -2.0f) {
+            b.SrcBlend = D3D12_BLEND_DEST_COLOR;
+            b.DestBlend = D3D12_BLEND_ZERO;
+            b.SrcBlendAlpha = D3D12_BLEND_ZERO;
+            b.DestBlendAlpha = D3D12_BLEND_ONE;
+        } else {
+            b.SrcBlend = b.SrcBlendAlpha = D3D12_BLEND_BLEND_FACTOR;
+            b.DestBlend = b.DestBlendAlpha = D3D12_BLEND_INV_BLEND_FACTOR;
+        }
         b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     }
     if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
@@ -2133,8 +2148,150 @@ void D3D12Backend::ClearChannels(Target& t, const float col[4], uint8_t mask, co
     }
 }
 
+bool D3D12Backend::EnsureAoTargets(uint32_t w, uint32_t h) {
+    if (ao_[0].res) {
+        D3D12_RESOURCE_DESC have = ao_[0].res->GetDesc();
+        if (have.Width == w && have.Height == h) return true;
+        for (AaTex& t : ao_) {
+            if (t.res) CurrentFrame().garbage.push_back(t.res);
+            t.res.Reset();
+        }
+    }
+    if (!ao_rtv_) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+        if (FAILED(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&ao_rtv_)))) return false;
+        ao_rtv_inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    }
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    for (int i = 0; i < 2; i++) {
+        D3D12_RESOURCE_DESC td = Texture2DDesc(DXGI_FORMAT_R16G16_FLOAT, w, h);
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_CLEAR_VALUE cv{};
+        cv.Format = DXGI_FORMAT_R16G16_FLOAT;
+        ao_[i].state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, ao_[i].state, &cv,
+                                                 IID_PPV_ARGS(&ao_[i].res))))
+            return false;
+        ao_[i].rtv = Cpu(ao_rtv_.Get(), UINT(i), ao_rtv_inc_);
+        dev_->CreateRenderTargetView(ao_[i].res.Get(), nullptr, ao_[i].rtv);
+    }
+    ao_w_ = w;
+    ao_h_ = h;
+    return true;
+}
+
+void D3D12Backend::DrawOcclusion(const State& s, const float* p) {
+    if (!(p[11] > 0)) return;
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || ds->w != rt->w || ds->h != rt->h) return;
+    float sx = float(rt->w) / float(std::max(rt->gw, 1u));
+    float sy = float(rt->h) / float(std::max(rt->gh, 1u));
+    D3D12_RECT rect{LONG(std::floor(s.viewport.x * sx)), LONG(std::floor(s.viewport.y * sy)),
+                    LONG(std::ceil((s.viewport.x + s.viewport.w) * sx)),
+                    LONG(std::ceil((s.viewport.y + s.viewport.h) * sy))};
+    if (s.viewport.w < 1 || s.viewport.h < 1) rect = {0, 0, LONG(rt->w), LONG(rt->h)};
+    rect.left = std::clamp(rect.left, 0L, LONG(rt->w));
+    rect.top = std::clamp(rect.top, 0L, LONG(rt->h));
+    rect.right = std::clamp(rect.right, rect.left, LONG(rt->w));
+    rect.bottom = std::clamp(rect.bottom, rect.top, LONG(rt->h));
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    // Low is a quarter of the frame. High is a half. The apply pass scales it back.
+    uint32_t div = p[9] != 0 ? 2u : 4u;
+    uint32_t aw = std::max(1u, rt->w / div);
+    uint32_t ah = std::max(1u, rt->h / div);
+    if (!EnsureAoTargets(aw, ah)) return;
+    float mapx = float(rt->w) / float(aw);
+    float mapy = float(rt->h) / float(ah);
+    D3D12_RECT ao{LONG(std::floor(float(rect.left) / mapx)), LONG(std::floor(float(rect.top) / mapy)),
+                  LONG(std::ceil(float(rect.right) / mapx)), LONG(std::ceil(float(rect.bottom) / mapy))};
+    ao.left = std::clamp(ao.left, 0L, LONG(aw));
+    ao.top = std::clamp(ao.top, 0L, LONG(ah));
+    ao.right = std::clamp(ao.right, ao.left, LONG(aw));
+    ao.bottom = std::clamp(ao.bottom, ao.top, LONG(ah));
+    if (ao.right <= ao.left || ao.bottom <= ao.top) return;
+    float zr = s.viewport.max_z - s.viewport.min_z;
+    if (!(zr > 0)) zr = 1;
+    float ao_w = float(ao.right - ao.left);
+    float ao_h = float(ao.bottom - ao.top);
+    float c[20] = {p[0], p[1], p[2], p[3], p[4] * zr, s.viewport.min_z + p[5] * zr, 0, 0,
+                   float(ao.left), float(ao.top), ao_w, ao_h, kAoRadius, kAoMaxSpan * ao_h, 0, 0, mapx, mapy, 0, p[11]};
+    auto draw = [&](const char* entry, D3D12_CPU_DESCRIPTOR_HANDLE rtv, DXGI_FORMAT rtv_fmt, float vw, float vh,
+                    const D3D12_RECT& sc, ID3D12Resource* depth, ID3D12Resource* src, float step_x, float step_y,
+                    bool multiply) {
+        ID3D12PipelineState* pso = EnsurePassPipeline(kAoHlsl, entry, rtv_fmt, multiply ? -2.0f : -1.0f, "vs");
+        if (!pso) return false;
+        uint32_t slot = AllocSrvSlots(4);
+        auto view = [&](int i, ID3D12Resource* res, DXGI_FORMAT fmt) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+            sv.Format = res ? fmt : DXGI_FORMAT_R16G16_FLOAT;
+            sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sv.Texture2D.MipLevels = 1;
+            dev_->CreateShaderResourceView(res, &sv, Cpu(srv_heap_.Get(), slot + UINT(i), srv_inc_));
+        };
+        view(0, depth, kDepthRead);
+        view(1, src, DXGI_FORMAT_R16G16_FLOAT);
+        c[14] = step_x;
+        c[15] = step_y;
+        Alloc cb = Upload(256, 256);
+        if (!cb.cpu) return false;
+        std::memcpy(cb.cpu, c, sizeof(c));
+        cl_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        D3D12_VIEWPORT vp{0, 0, vw, vh, 0, 1};
+        cl_->RSSetViewports(1, &vp);
+        cl_->RSSetScissorRects(1, &sc);
+        binds_ = {};
+        DrawFullScreen(pso, cb.gpu, slot);
+        return true;
+    };
+    // drop the depth view before the resource becomes a texture, and put the same view back afterwards
+    cl_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    Transition(ds->res.Get(), ds->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    auto finish = [&] {
+        Transition(ds->res.Get(), ds->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), rt->view, rtv_inc_);
+        D3D12_CPU_DESCRIPTOR_HANDLE dh = Cpu(dsv_heap_.Get(), ds->view, dsv_inc_);
+        cl_->OMSetRenderTargets(1, &rh, FALSE, &dh);
+        bound_rt_ = rt;
+        bound_ds_ = ds;
+        binds_ = {};
+        SetViewportScissor(s, rt->gw);
+    };
+    Transition(ao_[0].res.Get(), ao_[0].state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const char* entry = p[9] != 0 ? "gtao" : "occlusion";
+    bool ok = draw(entry, ao_[0].rtv, DXGI_FORMAT_R16G16_FLOAT, float(aw), float(ah), ao, ds->res.Get(), nullptr, 0, 0,
+                   false);
+    if (ok) {
+        Transition(ao_[0].res.Get(), ao_[0].state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Transition(ao_[1].res.Get(), ao_[1].state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        ok = draw("occlusion_blur", ao_[1].rtv, DXGI_FORMAT_R16G16_FLOAT, float(aw), float(ah), ao, nullptr,
+                  ao_[0].res.Get(), 1, 0, false);
+    }
+    if (ok) {
+        Transition(ao_[1].res.Get(), ao_[1].state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Transition(ao_[0].res.Get(), ao_[0].state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        ok = draw("occlusion_blur", ao_[0].rtv, DXGI_FORMAT_R16G16_FLOAT, float(aw), float(ah), ao, nullptr,
+                  ao_[1].res.Get(), 0, 1, false);
+    }
+    if (ok) {
+        Transition(ao_[0].res.Get(), ao_[0].state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Transition(rt->res.Get(), rt->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        D3D12_CPU_DESCRIPTOR_HANDLE scene = Cpu(rtv_heap_.Get(), rt->view, rtv_inc_);
+        draw("occlusion_apply", scene, rt->fmt, float(rt->w), float(rt->h), rect, ds->res.Get(), ao_[0].res.Get(), 0, 0,
+             true);
+        rt->drawn = true;
+    }
+    finish();
+}
+
 void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                          uint32_t stencil) {
+    if (flags == kClearOcclusion && count >= 3 && rects) {
+        DrawOcclusion(s, reinterpret_cast<const float*>(rects));
+        return;
+    }
     PerfScope perf_clear{g_perf.clear};
     if (cap_.file) {
         CapStep(s.rt);
